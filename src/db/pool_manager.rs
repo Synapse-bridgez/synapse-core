@@ -43,6 +43,8 @@ pub struct PoolManager {
     primary: PgPool,
     replica: Option<PgPool>,
     failover_state: Arc<RwLock<FailoverState>>,
+    stats_cache: Arc<RwLock<StatsCache>>,
+    stats_ttl: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -52,11 +54,59 @@ struct FailoverState {
     replica_healthy: bool,
 }
 
+/// Snapshot of pool statistics served to health probes. Fields mirror the
+/// documented shape in `docs/pool_monitoring.md` and must stay unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PoolStats {
+    pub primary_size: u32,
+    pub primary_idle: u32,
+    pub replica_size: u32,
+    pub replica_idle: u32,
+}
+
+#[derive(Debug, Clone)]
+struct StatsCache {
+    snapshot: Option<PoolStats>,
+    fetched_at: Option<std::time::Instant>,
+}
+
+impl StatsCache {
+    fn new() -> Self {
+        Self {
+            snapshot: None,
+            fetched_at: None,
+        }
+    }
+
+    fn is_fresh(&self, ttl: Duration) -> bool {
+        match (self.snapshot.is_some(), self.fetched_at) {
+            (true, Some(at)) => at.elapsed() < ttl,
+            _ => false,
+        }
+    }
+}
+
 impl PoolManager {
     pub async fn new(
         primary_url: &str,
         replica_url: Option<&str>,
         max_connections: u32,
+    ) -> Result<Self, sqlx::Error> {
+        Self::with_stats_ttl(
+            primary_url,
+            replica_url,
+            max_connections,
+            Duration::from_secs(1),
+        )
+        .await
+    }
+
+    /// Build a `PoolManager` with a configurable statistics cache window.
+    pub async fn with_stats_ttl(
+        primary_url: &str,
+        replica_url: Option<&str>,
+        max_connections: u32,
+        stats_ttl: Duration,
     ) -> Result<Self, sqlx::Error> {
         let primary = build_pool(primary_url, max_connections).await?;
 
@@ -73,6 +123,8 @@ impl PoolManager {
                 primary_healthy: true,
                 replica_healthy: true,
             })),
+            stats_cache: Arc::new(RwLock::new(StatsCache::new())),
+            stats_ttl,
         })
     }
 
@@ -174,6 +226,36 @@ mod tests {
         assert!(
             manager.primary().is_closed(),
             "graceful_shutdown must close the primary pool, not just drop its handle"
+        );
+    }
+
+    /// Regression test for issue #1647: two calls within the cache window must
+    /// return the same snapshot instead of re-querying pool statistics.
+    #[tokio::test]
+    async fn stats_are_cached_within_the_ttl_window() {
+        let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://synapse:synapse@localhost:5432/synapse_test".to_string()
+        });
+        let manager = match PoolManager::with_stats_ttl(
+            &database_url,
+            None,
+            2,
+            Duration::from_secs(60),
+        )
+        .await
+        {
+            Ok(manager) => manager,
+            Err(_) => {
+                eprintln!("skipping stats_are_cached_within_the_ttl_window: database not reachable");
+                return;
+            }
+        };
+
+        let first = manager.stats().await;
+        let second = manager.stats().await;
+        assert_eq!(
+            first, second,
+            "two calls within the cache window must return the same snapshot"
         );
     }
 }

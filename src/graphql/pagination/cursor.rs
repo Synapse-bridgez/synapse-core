@@ -17,6 +17,10 @@ pub struct CursorPagination {
     pub first: Option<i64>,
     /// Maximum number of items to return (backwards)
     pub last: Option<i64>,
+    /// Decoded value of `after`, computed once at construction time
+    pub decoded_after: Option<String>,
+    /// Decoded value of `before`, computed once at construction time
+    pub decoded_before: Option<String>,
 }
 
 impl CursorPagination {
@@ -46,19 +50,24 @@ impl CursorPagination {
             }
         }
 
-        // Validate cursor format
-        if let Some(ref a) = after {
-            Self::validate_cursor(a)?;
-        }
-        if let Some(ref b) = before {
-            Self::validate_cursor(b)?;
-        }
+        // Decode cursors once; the decoded values are reused by the offset
+        // helper instead of re-parsing the raw cursor string.
+        let decoded_after = match after {
+            Some(ref a) => Some(Self::decode_cursor(a)?),
+            None => None,
+        };
+        let decoded_before = match before {
+            Some(ref b) => Some(Self::decode_cursor(b)?),
+            None => None,
+        };
 
         Ok(Self {
             after,
             before,
             first,
             last,
+            decoded_after,
+            decoded_before,
         })
     }
 
@@ -164,6 +173,7 @@ impl CursorPagination {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn test_new_valid() {

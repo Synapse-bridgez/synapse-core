@@ -94,6 +94,11 @@ curl -X PUT http://localhost:3000/admin/flags/new_asset_support \
   -d '{"enabled": false}'
 ```
 
+**Force a snapshot reload:**
+```bash
+curl -X POST http://localhost:3000/admin/flags/refresh
+```
+
 ### Adding New Feature Flags
 
 Add new flags via SQL:

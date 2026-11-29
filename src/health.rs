@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 /// Severity level for a dependency
@@ -226,6 +228,49 @@ impl DependencyChecker for HorizonChecker {
                 error: e.to_string(),
             },
         }
+    }
+}
+
+/// TTL cache for dependency check results.
+///
+/// Health probes can be frequent; caching the snapshot for a short window
+/// avoids re-running the underlying checks (including the pool statistics
+/// query) on every request while keeping the returned fields unchanged.
+pub struct HealthCache {
+    ttl: Duration,
+    snapshot: Mutex<Option<(Instant, HashMap<String, DependencyStatus>)>>,
+}
+
+impl HealthCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            snapshot: Mutex::new(None),
+        }
+    }
+
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// Return the cached dependency snapshot if it is still within the TTL,
+    /// otherwise run the checks and store the fresh snapshot.
+    pub async fn get_or_refresh<F, Fut>(&self, refresh: F) -> HashMap<String, DependencyStatus>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = HashMap<String, DependencyStatus>>,
+    {
+        let mut guard = self.snapshot.lock().await;
+
+        if let Some((cached_at, ref cached)) = *guard {
+            if cached_at.elapsed() < self.ttl {
+                return cached.clone();
+            }
+        }
+
+        let fresh = refresh().await;
+        *guard = Some((Instant::now(), fresh.clone()));
+        fresh
     }
 }
 
