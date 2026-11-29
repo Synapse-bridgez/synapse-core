@@ -131,7 +131,8 @@ This applies the same cursor-based pagination with additional WHERE clauses for 
 
 1. **Use Reasonable Limits**: Typically 20-100 records per page
 2. **Cache Cursors**: Store cursors client-side to avoid re-fetching
-3. **Handle Empty Results**: Check for empty result sets to detect end of pagination
+3. **Handle Empty Results**: Check for empty result sets to detect end of pagination.
+   An empty page returns `next_cursor: null` (no cursor is encoded from an absent row).
 4. **Consistent Ordering**: Always use the same sort order (created_at DESC, id DESC)
 5. **Monitor Query Performance**: Use slow query logs to detect pagination issues
 
@@ -144,3 +145,7 @@ When using partitioned tables, cursor-based pagination works seamlessly:
 - No special handling required in application code
 
 See [partitioning.md](partitioning.md) for details on table partitioning.
+
+## `first` and `last` are mutually exclusive
+
+A cursor pagination request may set `first` (page forward, usually with `after`) or `last` (page backward, usually with `before`), never both. Sending both is rejected before any query runs with a GraphQL validation error, `extensions.code = "VALIDATION_ERROR"`, whose message names both `first` and `last`. The check lives in `PaginationArgs::validate` (`src/graphql/pagination.rs`); `CursorPagination::new` enforces the same rule for code that builds cursor parameters directly.
