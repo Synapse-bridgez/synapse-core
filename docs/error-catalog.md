@@ -131,18 +131,6 @@ This error catalog is version 1.0.0. API consumers can retrieve the latest versi
 
 - 1.0.0 - Initial error catalog with 19 error codes
 
-## GraphQL error codes
+## Retrying 429 responses
 
-The GraphQL API reports errors through `extensions.code` (see `src/graphql/error.rs`). `AppError` values returned by services map onto it as follows:
-
-| `AppError` variants | GraphQL `extensions.code` |
-|---------------------|---------------------------|
-| `Validation`, `BadRequest`, `InvalidTransactionAmount`, `AmountBelowMinimum`, `InvalidStellarAddress`, `TransactionAlreadyProcessed`, `InvalidStatusTransition`, `StaleTransition`, `MalformedWebhookPayload`, `InvalidSettlementAmount`, `SettlementAlreadyExists` | `VALIDATION_ERROR` |
-| `NotFound`, `TenantNotFound` | `NOT_FOUND` |
-| `Unauthorized`, `InvalidApiKey`, `AuthenticationFailed`, `InvalidWebhookSignature` | `AUTHENTICATION_ERROR` |
-| `InsufficientPermissions` | `AUTHORIZATION_ERROR` |
-| `RateLimitExceeded` | `RATE_LIMITED` (with `retryAfter`) |
-| `Database`, `DatabaseError` | `DATABASE_ERROR` (message redacted) |
-| `Redis`, `Anyhow`, `Internal` | `INTERNAL_ERROR` (message redacted) |
-
-Raw database, Redis and internal messages are logged on the server and never sent to the client.
+`utils::retry::retry_http_with_backoff` retries `429` and `5xx` responses. When the response carries a `Retry-After` header (a number of seconds, or an HTTP date), the helper sleeps for that long instead of its computed backoff, capped at `MAX_BACKOFF` (10 seconds). A date already in the past means no wait. Without the header the exponential backoff with jitter applies. The retry count and the set of retryable statuses are unchanged by the header.
