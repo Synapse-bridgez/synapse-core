@@ -61,6 +61,10 @@ This secret is used both for:
 - **Outgoing**: Signing webhooks created by this service
 - **Incoming**: Verifying webhooks received from other services
 
+## Missing secret
+
+If no signing secret is configured (`ANCHOR_WEBHOOK_SECRET` is unset or empty, and no Vault-backed secret is available), the middleware fails closed: every webhook request gets `500 Internal Server Error` with the generic body `{"error": "webhook verification is unavailable"}`, before any header is checked. The server log carries an `error` line with `config_key=ANCHOR_WEBHOOK_SECRET` so the operator knows what to set. The response never names the key and no secret value is ever logged.
+
 ## Event Filtering
 
 Webhook endpoints can be configured with filter rules to receive only events that match specific transaction criteria. Filters are applied before enqueuing deliveries to prevent unnecessary webhook traffic.
@@ -336,3 +340,14 @@ Signed Content: <timestamp>.<raw_json>
 - [Stellar Anchor Platform Authentication](https://developers.stellar.org/docs/anchoring-platform/admin-guide/authentication)
 - [HMAC RFC 2104](https://www.rfc-editor.org/rfc/rfc2104)
 - [Constant-time comparison](https://codahale.com/a-lesson-in-timing-attacks/)
+
+## Replay window
+
+The inbound anchor webhook middleware rejects a request whose `X-Webhook-Timestamp` is further from the server clock than the replay window, in either direction. The window is configurable with `WEBHOOK_REPLAY_WINDOW_SECS` (`Config::webhook_replay_window_secs`):
+
+| Setting | Value |
+|---------|-------|
+| Default | `300` seconds (5 minutes) |
+| Valid values | positive integers; `0` or a non-number stops startup with an error |
+
+Tighten it to shrink the replay window (keep it above your clock skew plus delivery latency), or loosen it if anchors send with a larger clock drift. The window applies to inbound anchor webhooks; the 5-minute figures elsewhere in this document for consumers verifying Synapse's outgoing webhooks are recommendations for those consumers and are not affected.
