@@ -1,5 +1,14 @@
 use crate::ApiState;
 use axum::{extract::State, http::StatusCode, response::IntoResponse, Json};
+use serde::Serialize;
+
+/// Serialized representation of a single active lock, including its owner.
+#[derive(Serialize)]
+struct LockResponse {
+    owner: String,
+    #[serde(flatten)]
+    lock: crate::services::lock_manager::LockSnapshot,
+}
 
 /// GET /admin/locks — list all active distributed locks held by this instance.
 pub async fn list_active_locks(State(_state): State<ApiState>) -> impl IntoResponse {
@@ -8,6 +17,14 @@ pub async fn list_active_locks(State(_state): State<ApiState>) -> impl IntoRespo
         .await;
 
     let overdue_count = locks.iter().filter(|l| l.overdue).count();
+
+    let locks: Vec<LockResponse> = locks
+        .into_iter()
+        .map(|lock| LockResponse {
+            owner: lock.owner.clone(),
+            lock,
+        })
+        .collect();
 
     (
         StatusCode::OK,

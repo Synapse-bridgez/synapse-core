@@ -200,6 +200,10 @@ pub struct Config {
     // Settlement batch limits
     pub settlement_max_batch_size: usize,
     pub settlement_min_tx_count: usize,
+    /// Maximum age (in seconds) of a swap oracle price feed before it is
+    /// rejected as stale. Configurable via `SWAP_ORACLE_STALENESS_THRESHOLD_SECS`.
+    /// Default: 60 (preserves prior hard-coded behaviour).
+    pub swap_oracle_staleness_threshold_secs: u64,
 }
 
 pub mod assets;
@@ -244,7 +248,7 @@ impl Config {
             let db_template = env::var("DATABASE_URL_TEMPLATE").ok();
             let db_url = db_template
                 .map(|template| template.replace("{password}", &db_password))
-                .unwrap_or_else(|| env::var("DATABASE_URL").unwrap_or_default());
+                .unwrap_or_else(|| env::var("DATABASE_URL").unwrap_or_defa
 
             (db_url, anchor_secret)
         } else {
