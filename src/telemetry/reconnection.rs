@@ -5,6 +5,29 @@
 
 use std::time::Duration;
 
+/// Why an export attempt to the telemetry backend failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ExportFailure {
+    /// The request never produced a response (connection refused, DNS, timeout...).
+    #[error("telemetry transport error: {0}")]
+    Transport(String),
+    /// The backend answered with a non-success HTTP status.
+    #[error("telemetry backend returned {status}: {body}")]
+    Status { status: u16, body: String },
+}
+
+impl ExportFailure {
+    /// Only transport errors and 5xx responses can succeed on a later attempt.
+    /// A 4xx (401, 403, 404, ...) will fail the same way every time, so it
+    /// must not be retried.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            ExportFailure::Transport(_) => true,
+            ExportFailure::Status { status, .. } => *status >= 500,
+        }
+    }
+}
+
 /// Configuration for reconnection behavior and circuit breaker.
 ///
 /// # Health Check
@@ -29,6 +52,9 @@ pub struct ReconnectionConfig {
     pub max_failures: u32,
     /// Duration to keep circuit open before attempting reset
     pub circuit_open_duration: Duration,
+    /// Backoff used for auth failures. Auth failures are not transient, so this is
+    /// much longer than `max_backoff`; set it to `Duration::ZERO` to stop retrying.
+    pub auth_backoff: Duration,
 }
 
 impl Default for ReconnectionConfig {
@@ -39,6 +65,7 @@ impl Default for ReconnectionConfig {
             backoff_multiplier: 2.0,
             max_failures: 5,
             circuit_open_duration: Duration::from_secs(60),
+            auth_backoff: Duration::from_secs(3600),
         }
     }
 }
@@ -106,11 +133,37 @@ impl ReconnectionManager {
     /// may open the circuit breaker if `max_failures` is reached. The caller should
     /// check `is_circuit_open()` before retrying.
     pub fn record_failure(&mut self) {
-        self.consecutive_failures += 1;
+        self.record_failure_kind(FailureKind::Network);
+    }
+
+    /// Records a failed connection attempt, branching the retry policy on error kind.
+    ///
+    /// # Health Check
+    ///
+    /// - [`FailureKind::Network`]: increments the failure counter and may open the
+    ///   circuit breaker at `max_failures`; retries keep the exponential backoff.
+    /// - [`FailureKind::Auth`]: logged distinctly and the circuit is opened immediately,
+    ///   since retrying with the same credentials cannot succeed. The caller should
+    ///   stop retrying (or wait `auth_backoff`).
+    pub fn record_failure_kind(&mut self, kind: FailureKind) {
         self.last_failure_time = Some(std::time::Instant::now());
 
-        if self.consecutive_failures >= self.config.max_failures {
-            self.circuit_open = true;
+        match kind {
+            FailureKind::Network => {
+                self.consecutive_failures += 1;
+                if self.consecutive_failures >= self.config.max_failures {
+                    self.circuit_open = true;
+                }
+            }
+            FailureKind::Auth => {
+                self.consecutive_failures += 1;
+                self.circuit_open = true;
+                tracing::error!(
+                    failure_kind = kind.label(),
+                    failures = self.consecutive_failures,
+                    "Telemetry exporter authentication failed; not retrying with the same credentials"
+                );
+            }
         }
     }
 
@@ -151,8 +204,22 @@ impl ReconnectionManager {
     ///
     /// The caller should sleep for this duration before retrying the export.
     pub fn next_backoff(&self) -> Duration {
+        self.next_backoff_for(FailureKind::Network)
+    }
+
+    /// Calculates the next backoff duration for a given failure kind.
+    ///
+    /// # Health Check
+    ///
+    /// - [`FailureKind::Network`]: exponential backoff with jitter, capped at `max_backoff`.
+    /// - [`FailureKind::Auth`]: returns `auth_backoff` (zero means stop retrying).
+    pub fn next_backoff_for(&self, kind: FailureKind) -> Duration {
         if self.consecutive_failures == 0 {
             return Duration::from_secs(0);
+        }
+
+        if kind == FailureKind::Auth {
+            return self.config.auth_backoff;
         }
 
         let base_backoff = self.config.initial_backoff.as_millis() as f64
@@ -168,6 +235,44 @@ impl ReconnectionManager {
         let final_backoff = capped_backoff + jitter;
 
         Duration::from_millis(final_backoff as u64)
+    }
+
+    /// Runs `attempt` until it succeeds, fails with an error that cannot be
+    /// retried, or the circuit opens.
+    ///
+    /// - Transport errors and 5xx responses are retried after
+    ///   [`next_backoff()`](Self::next_backoff); the backoff schedule is the
+    ///   one `record_failure` already drives.
+    /// - A 4xx response is returned immediately, with its status and body in
+    ///   the error. It does not count as a connection failure and does not
+    ///   consume backoff budget, because retrying cannot fix it.
+    /// - When the circuit opens, the last error is returned.
+    pub async fn run_with_retry<T, F, Fut>(&mut self, mut attempt: F) -> Result<T, ExportFailure>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T, ExportFailure>>,
+    {
+        loop {
+            if self.is_circuit_open() {
+                return Err(ExportFailure::Transport(
+                    "telemetry circuit breaker is open".to_string(),
+                ));
+            }
+            match attempt().await {
+                Ok(value) => {
+                    self.record_success();
+                    return Ok(value);
+                }
+                Err(e) if !e.is_retryable() => return Err(e),
+                Err(e) => {
+                    self.record_failure();
+                    if self.is_circuit_open() {
+                        return Err(e);
+                    }
+                    tokio::time::sleep(self.next_backoff()).await;
+                }
+            }
+        }
     }
 
     /// Returns the current number of consecutive failures.
@@ -385,6 +490,41 @@ mod tests {
             b2 >= 270,
             "Second backoff should be near 300ms (±10% jitter)"
         );
+    }
+
+    #[test]
+    fn test_auth_failure_stops_retrying_while_network_backs_off() {
+        let config = ReconnectionConfig {
+            max_failures: 5,
+            auth_backoff: Duration::ZERO,
+            ..Default::default()
+        };
+
+        // Auth failure: stops after one attempt.
+        let mut auth_manager = ReconnectionManager::with_config(config.clone());
+        auth_manager.record_failure_kind(FailureKind::Auth);
+        assert!(auth_manager.is_circuit_open());
+        assert!(!FailureKind::Auth.is_retryable());
+        assert_eq!(auth_manager.next_backoff_for(FailureKind::Auth), Duration::ZERO);
+
+        // Network failure: still backs off and retries.
+        let mut network_manager = ReconnectionManager::with_config(config);
+        network_manager.record_failure_kind(FailureKind::Network);
+        assert!(!network_manager.is_circuit_open());
+        assert!(FailureKind::Network.is_retryable());
+        assert!(network_manager.next_backoff_for(FailureKind::Network) > Duration::ZERO);
+        assert!(network_manager.next_backoff_for(FailureKind::Network) <= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_auth_failure_uses_longer_backoff_than_network() {
+        let mut manager = ReconnectionManager::new();
+        manager.record_failure_kind(FailureKind::Auth);
+        assert_eq!(
+            manager.next_backoff_for(FailureKind::Auth),
+            manager.config.auth_backoff
+        );
+        assert!(manager.config.auth_backoff > manager.config.max_backoff);
     }
 
     #[test]
