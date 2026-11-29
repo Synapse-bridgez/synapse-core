@@ -376,6 +376,30 @@ mod tests {
     }
 
     #[test]
+    fn app_error_conversion_attaches_code() {
+        use crate::error::AppError;
+
+        let cases: Vec<(AppError, &str)> = vec![
+            (AppError::Validation("bad".into()), CODE_VALIDATION),
+            (AppError::NotFound("x".into()), CODE_NOT_FOUND),
+            (AppError::Unauthorized("x".into()), CODE_AUTHENTICATION),
+            (
+                AppError::InsufficientPermissions("x".into()),
+                CODE_AUTHORIZATION,
+            ),
+            (AppError::RateLimitExceeded, CODE_RATE_LIMITED),
+            (AppError::DatabaseError("raw".into()), CODE_DATABASE),
+            (AppError::Internal("x".into()), CODE_INTERNAL),
+        ];
+
+        for (app_err, expected) in cases {
+            assert_eq!(app_error_code(&app_err), expected);
+            let err: GqlError = app_err.into();
+            assert_eq!(ext_code(&err).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
     fn all_variants_have_non_empty_codes() {
         let errors: Vec<GraphQlError> = vec![
             GraphQlError::Validation("v".into()),
