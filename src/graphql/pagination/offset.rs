@@ -24,6 +24,14 @@ impl OffsetPagination {
         Self { offset, limit }
     }
 
+    /// Creates offset pagination from an already-decoded cursor offset.
+    ///
+    /// The cursor is decoded once by the caller; this helper reuses the
+    /// decoded value instead of re-parsing the raw cursor string.
+    pub fn from_decoded_cursor(decoded_offset: i64, limit: Option<i64>) -> Self {
+        Self::new(Some(decoded_offset), limit)
+    }
+
     /// Returns the SQL OFFSET value
     pub fn sql_offset(&self) -> i64 {
         self.offset
@@ -52,6 +60,27 @@ impl OffsetPagination {
     /// Checks if there is a previous page
     pub fn has_prev_page(&self) -> bool {
         self.offset > 0
+    }
+
+    /// Builds a human-readable, screen-reader friendly description of a page.
+    ///
+    /// `item_count` is the number of items in the current page and
+    /// `total_count` is the total number of items when known.
+    pub fn describe_page(&self, item_count: usize, total_count: Option<i64>) -> String {
+        if item_count == 0 {
+            return match total_count {
+                Some(total) => format!("No results on this page. {total} total results."),
+                None => "No results on this page.".to_string(),
+            };
+        }
+
+        let start = self.offset + 1;
+        let end = self.offset + item_count as i64;
+
+        match total_count {
+            Some(total) => format!("Showing items {start} to {end} of {total} total results."),
+            None => format!("Showing items {start} to {end}."),
+        }
     }
 }
 
@@ -82,6 +111,20 @@ mod tests {
     fn test_clamps_offset_to_non_negative() {
         let pagination = OffsetPagination::new(Some(-10), None);
         assert_eq!(pagination.offset, 0);
+    }
+
+    #[test]
+    fn test_from_decoded_cursor_reuses_offset() {
+        let pagination = OffsetPagination::from_decoded_cursor(40, Some(20));
+        assert_eq!(pagination.offset, 40);
+        assert_eq!(pagination.limit, 20);
+    }
+
+    #[test]
+    fn test_from_decoded_cursor_clamps_negative() {
+        let pagination = OffsetPagination::from_decoded_cursor(-5, None);
+        assert_eq!(pagination.offset, 0);
+        assert_eq!(pagination.limit, DEFAULT_PAGE_SIZE);
     }
 
     #[test]
@@ -116,5 +159,14 @@ mod tests {
 
         let pagination = OffsetPagination::new(Some(20), Some(20));
         assert!(pagination.has_prev_page());
+    }
+
+    #[test]
+    fn test_describe_page() {
+        let pagination = OffsetPagination::new(Some(20), Some(20));
+        let description = pagination.describe_page(20, Some(100));
+        assert!(description.contains("21"));
+        assert!(description.contains("40"));
+        assert!(description.contains("100"));
     }
 }

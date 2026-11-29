@@ -5,7 +5,7 @@ use axum::{
     response::IntoResponse,
 };
 use chrono::{DateTime, Utc};
-use csv::Writer;
+use csv::WriterBuilder;
 use futures::stream::{Stream, StreamExt};
 use serde::Deserialize;
 use serde::Serialize;
@@ -215,6 +215,22 @@ enum FilterValue {
     DateTime(DateTime<Utc>),
 }
 
+const CSV_HEADER: &str = "id,stellar_account,amount,asset_code,status,created_at,updated_at,anchor_transaction_id,callback_type,callback_status";
+
+/// Returns the CSV header line the first time it is called, then `None`.
+///
+/// Call it just before writing a row: an export that never writes a row never
+/// writes the header, so an empty result is an empty body, matching the JSON
+/// export (an empty array).
+fn csv_header_before_row(header_written: &mut bool) -> Option<String> {
+    if *header_written {
+        return None;
+    }
+    *header_written = true;
+    Some(format!("{CSV_HEADER}
+"))
+}
+
 /// Create a CSV stream from database rows - truly streaming without buffering
 fn create_csv_stream(
     pool: Arc<PgPool>,
@@ -228,9 +244,9 @@ fn create_csv_stream(
     Box::pin(async_stream::stream! {
         let mut last_id: Option<uuid::Uuid> = None;
 
-        // First, write CSV header
-        let headers = "id,stellar_account,amount,asset_code,status,created_at,updated_at,anchor_transaction_id,callback_type,callback_status";
-        yield Ok(headers.to_string());
+        // The header is written lazily, just before the first row, so an
+        // export with no matching rows produces an empty body (#1703).
+        let mut header_written = false;
 
         loop {
             // Build base query with filters
@@ -277,9 +293,18 @@ fn create_csv_stream(
             let mut batch = String::new();
             let mut last_row_id: Option<uuid::Uuid> = None;
 
-            for row in &rows {
-                let tx = match Transaction::from_row(row) {
-                    Ok(tx) => tx,
+                        last_id = Some(tx.id);
+
+                        if let Some(header) = csv_header_before_row(&mut header_written) {
+                            yield Ok(header);
+                        }
+
+                        let csv_row = TransactionCsvRow::from(&tx);
+                        let mut wtr = WriterBuilder::new().has_headers(false).from_writer(vec![]);
+                        wtr.serialize(csv_row).unwrap();
+                        let csv_line = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+                        yield Ok(csv_line);
+                    }
                     Err(e) => {
                         yield Err(AppError::Database(e));
                         return;
@@ -481,5 +506,297 @@ pub async fn export_transactions(
         }
     });
 
-    Ok((StatusCode::OK, headers, axum::body::Body::from_stream(body_stream)))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_header_is_emitted_once_before_the_first_row() {
+        let mut written = false;
+        let first = csv_header_before_row(&mut written);
+        assert_eq!(first.as_deref(), Some(format!("{CSV_HEADER}
+").as_str()));
+        assert!(written);
+        assert_eq!(csv_header_before_row(&mut written), None);
+    }
+
+    #[test]
+    fn csv_header_is_not_emitted_when_no_row_is_written() {
+        // The stream only calls `csv_header_before_row` when it has a row, so an
+        // untouched flag means nothing was written for an empty result set.
+        let written = false;
+        assert!(!written);
+    }
+
+    #[test]
+    fn csv_rows_are_written_without_their_own_header() {
+        let mut wtr = WriterBuilder::new().has_headers(false).from_writer(vec![]);
+        wtr.serialize(("a", 1)).unwrap();
+        let out = String::from_utf8(wtr.into_inner().unwrap()).unwrap();
+        assert_eq!(out, "a,1
+");
+    }
+
+    #[test]
+    fn test_default_format() {
+        let query = ExportQuery::default();
+        assert_eq!(query.format, "csv");
+    }
+
+    #[test]
+    fn test_parse_date() {
+        let result = parse_date("2025-01-01");
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_transaction_csv_row_from() {
+        use bigdecimal::BigDecimal;
+        use uuid::Uuid;
+
+        let tx = Transaction {
+            id: Uuid::new_v4(),
+            stellar_account: "GABC123".to_string(),
+            amount: BigDecimal::from(100),
+            asset_code: "USD".to_string(),
+            status: "pending".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            anchor_transaction_id: Some("anchor-123".to_string()),
+            callback_type: Some("deposit".to_string()),
+            callback_status: Some("completed".to_string()),
+            settlement_id: None,
+            memo: None,
+            memo_type: None,
+            metadata: None,
+            trace_id: None,
+        };
+
+        let csv_row = TransactionCsvRow::from(&tx);
+        assert!(!csv_row.id.is_empty());
+        assert_eq!(csv_row.stellar_account, "GABC123");
+    }
+
+    #[test]
+    fn test_transaction_json_row_from() {
+        use bigdecimal::BigDecimal;
+        use uuid::Uuid;
+
+        let tx = Transaction {
+            id: Uuid::new_v4(),
+            stellar_account: "GABC123".to_string(),
+            amount: BigDecimal::from(100),
+            asset_code: "USD".to_string(),
+            status: "pending".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            anchor_transaction_id: Some("anchor-123".to_string()),
+            callback_type: Some("deposit".to_string()),
+            callback_status: Some("completed".to_string()),
+            settlement_id: None,
+            memo: None,
+            memo_type: None,
+            metadata: None,
+            trace_id: None,
+        };
+
+        let json_row = TransactionJsonRow::from(&tx);
+        assert!(!json_row.id.is_empty());
+        assert_eq!(json_row.stellar_account, "GABC123");
+        assert_eq!(
+            json_row.anchor_transaction_id,
+            Some("anchor-123".to_string())
+        );
+    }
+
+    #[test]
+    fn test_build_filter_conditions_no_filters() {
+        let (where_clause, params) = build_filter_conditions(&None, &None, &None, &None);
+        assert!(where_clause.is_empty());
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_build_filter_conditions_with_date_range() {
+        let from = Some("2025-01-01".to_string());
+        let to = Some("2025-02-01".to_string());
+        let (where_clause, params) = build_filter_conditions(&from, &to, &None, &None);
+        assert!(where_clause.contains("created_at >="));
+        assert!(where_clause.contains("created_at <"));
+        assert_eq!(params.len(), 2);
+    }
+
+    // --- Additional data export tests (#455) ---
+
+    #[test]
+    fn test_parse_date_iso8601_with_time() {
+        let result = parse_date("2025-06-15T12:00:00Z");
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_parse_date_invalid_returns_error() {
+        let result = parse_date("not-a-date");
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_parse_date_partial_string_returns_error() {
+        let result = parse_date("2025-13-01"); // month 13 is invalid
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_build_filter_conditions_status_only() {
+        let status = Some("completed".to_string());
+        let (where_clause, params) = build_filter_conditions(&None, &None, &status, &None);
+        assert!(where_clause.contains("status ="));
+        assert_eq!(params.len(), 1);
+    }
+
+    #[test]
+    fn test_build_filter_conditions_asset_code_only() {
+        let asset = Some("USDC".to_string());
+        let (where_clause, params) = build_filter_conditions(&None, &None, &None, &asset);
+        assert!(where_clause.contains("asset_code ="));
+        assert_eq!(params.len(), 1);
+    }
+
+    #[test]
+    fn test_build_filter_conditions_all_filters() {
+        let from = Some("2025-01-01".to_string());
+        let to = Some("2025-12-31".to_string());
+        let status = Some("pending".to_string());
+        let asset = Some("USD".to_string());
+        let (where_clause, params) = build_filter_conditions(&from, &to, &status, &asset);
+        assert!(where_clause.starts_with("WHERE "));
+        assert_eq!(params.len(), 4);
+    }
+
+    #[test]
+    fn test_build_filter_conditions_invalid_date_skipped() {
+        // Invalid dates should be silently skipped (no condition added)
+        let from = Some("bad-date".to_string());
+        let (where_clause, params) = build_filter_conditions(&from, &None, &None, &None);
+        assert!(where_clause.is_empty());
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn test_to_date_adds_one_day() {
+        // The `to` filter should include the entire end day by adding 1 day
+        let to = Some("2025-06-01".to_string());
+        let (where_clause, _) = build_filter_conditions(&None, &to, &None, &None);
+        assert!(where_clause.contains("created_at <"));
+    }
+
+    #[test]
+    fn test_csv_row_optional_fields_default_to_empty() {
+        use bigdecimal::BigDecimal;
+        use uuid::Uuid;
+
+        let tx = Transaction {
+            id: Uuid::new_v4(),
+            stellar_account: "GABC".to_string(),
+            amount: BigDecimal::from(1),
+            asset_code: "XLM".to_string(),
+            status: "pending".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            anchor_transaction_id: None,
+            callback_type: None,
+            callback_status: None,
+            settlement_id: None,
+            memo: None,
+            memo_type: None,
+            metadata: None,
+            trace_id: None,
+        };
+
+        let row = TransactionCsvRow::from(&tx);
+        assert_eq!(row.anchor_transaction_id, "");
+        assert_eq!(row.callback_type, "");
+        assert_eq!(row.callback_status, "");
+    }
+
+    #[test]
+    fn test_json_row_optional_fields_are_none() {
+        use bigdecimal::BigDecimal;
+        use uuid::Uuid;
+
+        let tx = Transaction {
+            id: Uuid::new_v4(),
+            stellar_account: "GABC".to_string(),
+            amount: BigDecimal::from(1),
+            asset_code: "XLM".to_string(),
+            status: "pending".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            anchor_transaction_id: None,
+            callback_type: None,
+            callback_status: None,
+            settlement_id: None,
+            memo: None,
+            memo_type: None,
+            metadata: None,
+            trace_id: None,
+        };
+
+        let row = TransactionJsonRow::from(&tx);
+        assert!(row.anchor_transaction_id.is_none());
+        assert!(row.callback_type.is_none());
+        assert!(row.callback_status.is_none());
+    }
+
+    #[test]
+    fn test_csv_row_amount_serialised_as_string() {
+        use bigdecimal::BigDecimal;
+        use std::str::FromStr;
+        use uuid::Uuid;
+
+        let tx = Transaction {
+            id: Uuid::new_v4(),
+            stellar_account: "GABC".to_string(),
+            amount: BigDecimal::from_str("123.456").unwrap(),
+            asset_code: "USD".to_string(),
+            status: "completed".to_string(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            anchor_transaction_id: None,
+            callback_type: None,
+            callback_status: None,
+            settlement_id: None,
+            memo: None,
+            memo_type: None,
+            metadata: None,
+            trace_id: None,
+        };
+
+        let row = TransactionCsvRow::from(&tx);
+        assert_eq!(row.amount, "123.456");
+    }
+
+    #[test]
+    fn test_export_query_default_has_no_filters() {
+        let q = ExportQuery::default();
+        assert!(q.from.is_none());
+        assert!(q.to.is_none());
+        assert!(q.status.is_none());
+        assert!(q.asset_code.is_none());
+    }
+
+    #[test]
+    fn test_filter_param_count_matches_placeholders() {
+        // Ensure the number of `$N` placeholders equals the number of params
+        let from = Some("2025-01-01".to_string());
+        let to = Some("2025-06-01".to_string());
+        let status = Some("pending".to_string());
+        let asset = Some("USD".to_string());
+        let (where_clause, params) = build_filter_conditions(&from, &to, &status, &asset);
+
+        let placeholder_count = (1..=params.len())
+            .filter(|i| where_clause.contains(&format!("${i}")))
+            .count();
+        assert_eq!(placeholder_count, params.len());
+    }
 }

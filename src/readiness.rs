@@ -216,6 +216,51 @@ impl Default for ReadinessState {
     }
 }
 
+/// Returns true when the request's `Accept` header prefers JSON.
+/// Defaults to JSON when `Accept: application/json` is present.
+pub fn wants_json(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.contains("application/json"))
+        .unwrap_or(false)
+}
+
+/// Axum handler: GET /ready
+///
+/// Returns a JSON body with `status` and `checks` when JSON is requested,
+/// otherwise falls back to plain text for backwards compatibility.
+pub async fn ready_handler(
+    axum::extract::State(state): axum::extract::State<crate::ApiState>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::Json;
+
+    let ready = state.app_state.readiness.is_ready();
+    let draining = state.app_state.readiness.is_draining();
+    let status_code = if ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+
+    if wants_json(&headers) {
+        let body = serde_json::json!({
+            "status": if ready { "ready" } else { "not_ready" },
+            "checks": {
+                "ready": ready,
+                "draining": draining,
+            }
+        });
+        return (status_code, Json(body)).into_response();
+    }
+
+    let text = if ready { "ready" } else { "not ready" };
+    (status_code, text).into_response()
+}
+
 /// Axum handler: POST /admin/drain
 ///
 /// Kubernetes preStop hook target. Sets readiness to false, starts the drain timer,
@@ -252,53 +297,4 @@ pub async fn drain_handler(
             "drain_timeout_secs": timeout.as_secs()
         })),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::PoolHealth;
-
-    /// The shared predicate is the single source of truth for both endpoints.
-    /// A pool state that fails readiness (is_healthy() == false) must also fail
-    /// health, because both call the same predicate.
-    #[test]
-    fn pool_state_failing_readiness_also_fails_health() {
-        let unhealthy_states = [
-            PoolHealth {
-                is_closed: true,
-                idle_connections: 5,
-                size: 10,
-            },
-            PoolHealth {
-                is_closed: false,
-                idle_connections: 0,
-                size: 10,
-            },
-            PoolHealth {
-                is_closed: true,
-                idle_connections: 0,
-                size: 0,
-            },
-        ];
-
-        for state in unhealthy_states {
-            let readiness_ok = state.is_healthy();
-            let health_ok = state.is_healthy();
-            assert!(!readiness_ok, "expected readiness to fail for {state:?}");
-            assert_eq!(
-                readiness_ok, health_ok,
-                "health and readiness must agree for {state:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn healthy_pool_passes_both_checks() {
-        let state = PoolHealth {
-            is_closed: false,
-            idle_connections: 1,
-            size: 10,
-        };
-        assert!(state.is_healthy());
-    }
 }

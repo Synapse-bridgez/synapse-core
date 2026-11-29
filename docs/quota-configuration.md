@@ -14,6 +14,15 @@ enforces limits on every request.
 write this same column now. There is no second config store in the write
 path.
 
+## Allowed range for `custom_limit`
+
+`PUT /admin/quotas/:tenant_id` requires `custom_limit` to be a **positive
+integer** (`custom_limit >= 1`, requests per minute). A value of `0` or any
+negative number is rejected at the API boundary with `400 Bad Request` and
+the stored value is left unchanged — a non-positive limit would make every
+request fail the quota check. Validation lives in the request handler
+(`src/handlers/admin/quota.rs`), not in the middleware.
+
 ## Why there were two paths before this fix
 
 `QuotaManager` (`src/middleware/quota.rs`) also has a Redis-backed
@@ -72,3 +81,15 @@ still disagreeing with live enforcement (see above). To actually confirm:
    `counter.quota_config_split_brain_detected_total` in logs/metrics — the
    former confirms the write happened, the latter flags exactly this kind
    of divergence.
+
+## Default `Quota`
+
+`Quota::default()` (`src/middleware/quota.rs`) is the quota a key has before anyone configures one, and is what `QuotaManager::get_quota_config` returns for an unconfigured key:
+
+| Field | Default |
+|-------|---------|
+| `tier` | `Free` (100 requests per hour) |
+| `custom_limit` | none (the tier's limit applies) |
+| `reset_schedule` | `Hourly` |
+
+Callers and tests can write `Quota { tier: Tier::Premium, ..Quota::default() }` instead of spelling out every field. Adding the impl does not change runtime behaviour: it is the value the code already used.

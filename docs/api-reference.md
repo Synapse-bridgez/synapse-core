@@ -340,6 +340,92 @@ Query parameters:
 | cursor         | string | Pagination cursor                    |
 | limit          | int    | Page size (max 100, default 25)      |
 
-Response `
+Response `200` — paginated list (same shape as `GET /transactions`).
 
-/* … truncated 7063 chars — edit only what you need near the top … */
+---
+
+## Admin
+
+All `/admin/*` endpoints require the `Authorization: Bearer <ADMIN_API_KEY>` header.
+
+Admin endpoints registered in `src/lib.rs` and `src/handlers/admin/`:
+
+| Method | Path | Handler |
+|--------|------|---------|
+| `PATCH` | `/admin/transactions/bulk-status` | `bulk_status::bulk_update_status_api` |
+| `POST` | `/admin/drain` | `readiness` drain handler |
+| `GET` | `/admin/webhooks/health`, `/admin/webhooks/health/:id` | `list_webhook_health`, `get_webhook_health` |
+| `GET` `PUT` `DELETE` | `/admin/quotas`, `/admin/quotas/:tenant_id`, `/admin/quotas/:tenant_id/reset` | `quota::*` |
+| `GET` | `/admin/locks` | `locks::list_active_locks` |
+| `GET` | `/admin/audit/search` | `audit::search_audit_logs_handler` |
+| `POST` `GET` | `/admin/compliance/reports` | `compliance::generate_report`, `compliance::list_reports` |
+| `PATCH` | `/admin/settlements/:id/status` | `settlements::update_settlement_status` |
+| `GET` | `/admin/reconciliation` | `reconciliation::reconciliation_routes` |
+
+There is no `GET /admin/audit/export` endpoint. To read audit records, use the paginated `GET /admin/audit/search`. Only the endpoints documented below have full request and response examples; the others are listed so integrators know they exist.
+
+### `PATCH /admin/transactions/bulk-status`
+
+Returns the audit log of administrative actions.
+
+### `GET /admin/locks`
+
+Lists currently held distributed locks.
+
+### `GET /admin/quota`
+
+Returns per-account quota usage.
+
+---
+
+## Keyboard navigation
+
+The admin dashboard surfaces the `/admin/audit`, `/admin/locks`, and `/admin/quota`
+endpoints (handlers in `src/handlers/admin/`). The dashboard is fully operable
+without a pointer device so screen-reader and keyboard-only users can review each
+endpoint's data.
+
+### Focus order
+
+Focus moves in a predictable, top-to-bottom order that mirrors the endpoint
+descriptions above:
+
+1. **Skip link** — "Skip to admin content" (first focusable element on every page).
+2. **Primary navigation** — the admin section links, in the order
+   `/admin/audit` → `/admin/locks` → `/admin/quota`.
+3. **Page heading** — the endpoint title (e.g. "Audit log"), announced as a level-1 heading.
+4. **Toolbar** — refresh and filter controls for the current endpoint.
+5. **Data region** — the results table or list for the endpoint:
+   - `/admin/audit` — audit entries (timestamp, actor, action, target).
+   - `/admin/locks` — held locks (lock key, owner, acquired at, expiry).
+   - `/admin/quota` — quota rows (account, used, limit, remaining).
+6. **Pagination / load-more** — after the data region.
+
+Each data region is a labelled landmark (`role="region"` with an accessible name
+matching the endpoint) so screen readers can jump directly to it.
+
+### Keyboard shortcuts
+
+| Key            | Action                                                        |
+|----------------|---------------------------------------------------------------|
+| `Tab`          | Move focus to the next control in the order above             |
+| `Shift+Tab`    | Move focus to the previous control                            |
+| `Enter`        | Activate the focused link, button, or row                     |
+| `Space`        | Toggle the focused checkbox or expand/collapse a row           |
+| `Arrow Up/Down`| Move between rows within the focused data region              |
+| `Home` / `End` | Jump to the first / last row in the focused data region       |
+| `r`            | Refresh the current endpoint's data                           |
+| `?`            | Open the keyboard shortcut help dialog                        |
+| `Esc`          | Close the help dialog or clear the active filter              |
+
+Shortcuts are only active while focus is inside the admin dashboard and are
+suppressed while a text input has focus, so typing in a filter field never
+triggers them.
+
+### Screen-reader notes
+
+- Row counts and result summaries are announced via a polite live region after
+  each refresh or filter change.
+- Loading and error states for each endpoint are announced, so users know when
+  `/admin/audit`, `/admin/locks`, or `/admin/quota` data is refreshing or failed.
+- Tables expose proper row and column headers so cell values are read with context.

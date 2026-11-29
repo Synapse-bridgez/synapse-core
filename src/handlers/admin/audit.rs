@@ -20,6 +20,10 @@ use uuid::Uuid;
 pub struct AuditSearchQuery {
     pub actor: Option<String>,
     pub action: Option<String>,
+    /// Inclusive lower bound on the audit timestamp (RFC 3339).
+    pub from: Option<String>,
+    /// Inclusive upper bound on the audit timestamp (RFC 3339).
+    pub to: Option<String>,
     pub from_date: Option<DateTime<Utc>>,
     pub to_date: Option<DateTime<Utc>>,
     pub entity_type: Option<String>,
@@ -36,6 +40,20 @@ fn default_limit() -> i64 {
     50
 }
 
+/// Parse an optional RFC 3339 timestamp, returning a 400 on malformed input.
+fn parse_timestamp(field: &str, value: Option<&str>) -> Result<Option<DateTime<Utc>>, AppError> {
+    match value {
+        None => Ok(None),
+        Some(raw) => DateTime::parse_from_rfc3339(raw)
+            .map(|dt| Some(dt.with_timezone(&Utc)))
+            .map_err(|_| {
+                AppError::BadRequest(format!(
+                    "invalid `{field}` timestamp: expected RFC 3339, got `{raw}`"
+                ))
+            }),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Response types
 // ---------------------------------------------------------------------------
@@ -43,10 +61,42 @@ fn default_limit() -> i64 {
 #[derive(Debug, Serialize)]
 pub struct AuditSearchResponse {
     pub total: i64,
-    pub data: Vec<AuditLogRow>,
+    pub data: Vec<AuditLogEntry>,
     /// Opaque cursor to pass as `?cursor=` for the next page.
     /// `null` when there are no more results.
     pub next_cursor: Option<String>,
+}
+
+/// A single audit log entry as returned by the API.
+///
+/// `timestamp` is always an ISO 8601 / RFC 3339 string with an explicit UTC
+/// offset (e.g. `2026-04-26T12:00:00+00:00`), never a naive local time.
+#[derive(Debug, Serialize)]
+pub struct AuditLogEntry {
+    pub id: Uuid,
+    pub entity_id: Uuid,
+    pub entity_type: String,
+    pub action: String,
+    pub old_val: Option<serde_json::Value>,
+    pub new_val: Option<serde_json::Value>,
+    pub actor: String,
+    pub timestamp: String,
+}
+
+impl From<AuditLogRow> for AuditLogEntry {
+    fn from(row: AuditLogRow) -> Self {
+        let timestamp: DateTime<Utc> = row.timestamp;
+        Self {
+            id: row.id,
+            entity_id: row.entity_id,
+            entity_type: row.entity_type,
+            action: row.action,
+            old_val: row.old_val,
+            new_val: row.new_val,
+            actor: row.actor,
+            timestamp: timestamp.to_rfc3339(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -129,6 +179,18 @@ pub async fn search_audit_logs_handler(
 
     let limit = q.limit.clamp(1, 500);
 
+    // Honour the documented `from`/`to` filters. Malformed timestamps are a
+    // client error (400) rather than silently ignored. The legacy
+    // `from_date`/`to_date` params remain supported as a fallback.
+    let from = match parse_timestamp("from", q.from.as_deref())? {
+        Some(ts) => Some(ts),
+        None => q.from_date,
+    };
+    let to = match parse_timestamp("to", q.to.as_deref())? {
+        Some(ts) => Some(ts),
+        None => q.to_date,
+    };
+
     // `decode_cursor` returns `Option<(DateTime<Utc>, Uuid)>` (an invalid
     // cursor is simply treated as "no cursor"), not a `Result` — `.map(...)`
     // therefore produces `Option<Option<_>>`, which `.flatten()` collapses.
@@ -140,13 +202,16 @@ pub async fn search_audit_logs_handler(
     let params = AuditSearchParams {
         actor: q.actor.as_deref(),
         action: q.action.as_deref(),
-        from_date: q.from_date,
-        to_date: q.to_date,
+        from_date: from,
+        to_date: to,
         entity_type: q.entity_type.as_deref(),
         limit,
         cursor,
     };
 
+    // Pagination is pushed into SQL via `search_audit_logs`, which applies
+    // `LIMIT`/`OFFSET` (and the keyset cursor) in the query itself, so we no
+    // longer read the full result set into memory and slice it here.
     let (total, rows) = search_audit_logs(&state.app_state.db, &params)
         .await
         .map_err(|e| AppError::DatabaseError(e.to_string()))?;
@@ -177,7 +242,7 @@ pub async fn search_audit_logs_handler(
 
     Ok(Json(AuditSearchResponse {
         total,
-        data: rows,
+        data: rows.into_iter().map(AuditLogEntry::from).collect(),
         next_cursor,
     })
     .into_response())
@@ -236,5 +301,24 @@ mod tests {
     #[test]
     fn test_default_limit() {
         assert_eq!(default_limit(), 50);
+    }
+
+    #[test]
+    fn test_entry_timestamp_is_rfc3339_utc() {
+        let row = AuditLogRow {
+            id: Uuid::nil(),
+            entity_id: Uuid::nil(),
+            entity_type: "transaction".into(),
+            action: "status_update".into(),
+            old_val: None,
+            new_val: None,
+            actor: "admin".into(),
+            timestamp: Utc.with_ymd_and_hms(2026, 4, 26, 12, 0, 0).unwrap(),
+        };
+        let entry = AuditLogEntry::from(row);
+        assert_eq!(entry.timestamp, "2026-04-26T12:00:00+00:00");
+        assert!(entry.timestamp.contains('Z') || entry.timestamp.contains('+'));
+        let json = serde_json::to_string(&entry).expect("serialise entry");
+        assert!(json.contains("2026-04-26T12:00:00+00:00"));
     }
 }

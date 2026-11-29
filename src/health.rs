@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
 use tokio::time::timeout;
 
 /// Severity level for a dependency
@@ -22,6 +24,31 @@ pub struct HealthResponse {
     pub dependencies: HashMap<String, DependencyStatus>,
 }
 
+impl HealthResponse {
+    /// Render the health response as a JSON body for assistive tools.
+    ///
+    /// The JSON includes a top-level `status` field and a `checks` map so
+    /// screen readers and other clients can parse the overall state.
+    pub fn to_json(&self) -> String {
+        let checks: HashMap<&String, &DependencyStatus> = self.dependencies.iter().collect();
+        let payload = serde_json::json!({
+            "status": self.status,
+            "version": self.version,
+            "uptime_seconds": self.uptime_seconds,
+            "checks": checks,
+        });
+        payload.to_string()
+    }
+
+    /// Render the health response as a plain-text fallback.
+    pub fn to_plain_text(&self) -> String {
+        format!(
+            "status: {}\nversion: {}\nuptime_seconds: {}\n",
+            self.status, self.version, self.uptime_seconds
+        )
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DependencyStatus {
@@ -37,14 +64,37 @@ pub enum DependencyStatus {
     },
 }
 
-/// Shared pool-health predicate used by both `/health` and `/ready`.
-///
-/// This is the single source of truth for whether a database pool is
-/// considered healthy. Readiness is the stricter consumer: a pool that fails
-/// this predicate fails readiness, and `/health` must not report the pool as
-/// healthy in that case either.
-pub fn is_pool_healthy(stats: &crate::db::pool_manager::PoolStats) -> bool {
-    stats.is_healthy()
+/// Health of a single component (for example the database) in the shape every
+/// probe endpoint should use: a `status` string and, when the check was timed,
+/// a `latency_ms`. Keeping one type here means `/health`, `/ready` and any
+/// future probe serialise the same component the same way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentHealth {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+impl ComponentHealth {
+    /// A component that answered its check, optionally with how long it took.
+    pub fn ok(latency_ms: Option<u64>) -> Self {
+        Self {
+            status: "ok".to_string(),
+            latency_ms,
+        }
+    }
+
+    /// A component that did not answer its check.
+    pub fn down() -> Self {
+        Self {
+            status: "down".to_string(),
+            latency_ms: None,
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.status == "ok"
+    }
 }
 
 #[async_trait]
@@ -181,6 +231,49 @@ impl DependencyChecker for HorizonChecker {
     }
 }
 
+/// TTL cache for dependency check results.
+///
+/// Health probes can be frequent; caching the snapshot for a short window
+/// avoids re-running the underlying checks (including the pool statistics
+/// query) on every request while keeping the returned fields unchanged.
+pub struct HealthCache {
+    ttl: Duration,
+    snapshot: Mutex<Option<(Instant, HashMap<String, DependencyStatus>)>>,
+}
+
+impl HealthCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            snapshot: Mutex::new(None),
+        }
+    }
+
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    /// Return the cached dependency snapshot if it is still within the TTL,
+    /// otherwise run the checks and store the fresh snapshot.
+    pub async fn get_or_refresh<F, Fut>(&self, refresh: F) -> HashMap<String, DependencyStatus>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = HashMap<String, DependencyStatus>>,
+    {
+        let mut guard = self.snapshot.lock().await;
+
+        if let Some((cached_at, ref cached)) = *guard {
+            if cached_at.elapsed() < self.ttl {
+                return cached.clone();
+            }
+        }
+
+        let fresh = refresh().await;
+        *guard = Some((Instant::now(), fresh.clone()));
+        fresh
+    }
+}
+
 pub async fn check_health(
     postgres: PostgresChecker,
     redis: RedisChecker,
@@ -254,5 +347,29 @@ fn determine_overall_status(dependencies: &HashMap<String, DependencyStatus>) ->
         "degraded".to_string()
     } else {
         "healthy".to_string()
+    }
+}
+
+#[cfg(test)]
+mod component_health_tests {
+    use super::*;
+
+    #[test]
+    fn ok_with_latency_serialises_both_fields() {
+        let json = serde_json::to_value(ComponentHealth::ok(Some(3))).unwrap();
+        assert_eq!(json, serde_json::json!({ "status": "ok", "latency_ms": 3 }));
+    }
+
+    #[test]
+    fn ok_without_latency_omits_the_field() {
+        let json = serde_json::to_value(ComponentHealth::ok(None)).unwrap();
+        assert_eq!(json, serde_json::json!({ "status": "ok" }));
+    }
+
+    #[test]
+    fn down_is_not_ok() {
+        let health = ComponentHealth::down();
+        assert!(!health.is_ok());
+        assert_eq!(health.latency_ms, None);
     }
 }
