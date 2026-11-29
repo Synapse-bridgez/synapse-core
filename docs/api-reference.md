@@ -120,6 +120,28 @@ Response `200`:
 
 ---
 
+## GraphQL
+
+### `POST /graphql`
+
+GraphQL endpoint. The `X-Tenant-Id` header is **required** on every request; requests without it are rejected by the tenant middleware.
+
+Required headers:
+
+| Header        | Required | Description                          |
+|---------------|----------|--------------------------------------|
+| `X-Tenant-Id` | yes      | Tenant identifier for the request    |
+| `Content-Type`| yes      | `application/json`                   |
+
+```bash
+curl -X POST http://localhost:3000/graphql \
+  -H "Content-Type: application/json" \
+  -H "X-Tenant-Id: <tenant-id>" \
+  -d '{ "query": "{ __typename }" }'
+```
+
+---
+
 ## Transactions
 
 ### `POST /callback`

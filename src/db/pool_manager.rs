@@ -136,6 +136,11 @@ impl PoolManager {
         self.replica.as_ref()
     }
 
+    /// Statistics for the primary pool, used by the health/readiness checks.
+    pub fn primary_stats(&self) -> PoolStats {
+        PoolStats::from_pool(&self.primary)
+    }
+
     pub async fn read_pool(&self) -> (&PgPool, bool) {
         let state = self.failover_state.read().await;
 

@@ -2,6 +2,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// Shared pool-health predicate used by both `/health` (liveness) and `/ready`
+/// (readiness). Readiness is the stricter criterion: a pool that fails this
+/// predicate fails readiness, and liveness must not report healthy either.
+///
+/// A pool is considered healthy only when it has not been closed and has at
+/// least one idle connection available to serve traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolHealth {
+    pub is_closed: bool,
+    pub idle_connections: u32,
+    pub size: u32,
+}
+
+impl PoolHealth {
+    /// The single source of truth for pool health.
+    pub fn is_healthy(&self) -> bool {
+        !self.is_closed && self.idle_connections > 0
+    }
+}
+
 /// Readiness state for the application.
 /// Used for Kubernetes readiness probes and connection draining.
 #[derive(Clone)]

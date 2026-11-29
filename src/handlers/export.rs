@@ -137,10 +137,14 @@ impl From<&Transaction> for TransactionJsonRow {
 const BATCH_SIZE: i64 = 1000;
 
 /// Type alias for the stream of CSV rows
-type CsvStream = Pin<Box<dyn Stream<Item = Result<String, sqlx::Error>> + Send>>;
+///
+/// Each item is a chunk of the export body. Errors are surfaced as
+/// `AppError` so the response can be terminated with a clear failure
+/// instead of a silently truncated success.
+type CsvStream = Pin<Box<dyn Stream<Item = Result<String, AppError>> + Send>>;
 
 /// Type alias for the stream of JSON rows
-type JsonStream = Pin<Box<dyn Stream<Item = Result<String, sqlx::Error>> + Send>>;
+type JsonStream = Pin<Box<dyn Stream<Item = Result<String, AppError>> + Send>>;
 
 /// Parse date string to DateTime<Utc>
 fn parse_date(date_str: &str) -> Result<DateTime<Utc>, String> {
@@ -266,46 +270,28 @@ fn create_csv_stream(
                 sql = format!("{sql} ORDER BY id ASC LIMIT {BATCH_SIZE}");
             }
 
-            // Execute query
             let mut query = sqlx::query(&sql);
-
-            // Bind parameters based on filter count
-            for param in params.iter() {
-                match param {
-                    FilterValue::String(s) => {
-                        query = query.bind(s.clone());
-                    }
-                    FilterValue::DateTime(dt) => {
-                        query = query.bind(*dt);
-                    }
-                }
+            for param in &params {
+                query = match param {
+                    FilterValue::String(s) => query.bind(s),
+                    FilterValue::DateTime(dt) => query.bind(dt),
+                };
             }
 
-            let mut rows = query.fetch(&*pool_clone);
+            let rows = match query.fetch_all(pool_clone.as_ref()).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    yield Err(AppError::Database(e));
+                    return;
+                }
+            };
 
-            let mut batch_has_rows = false;
+            if rows.is_empty() {
+                break;
+            }
 
-            while let Some(row) = rows.next().await {
-                match row {
-                    Ok(row) => {
-                        batch_has_rows = true;
-                        let tx = Transaction {
-                            id: row.get("id"),
-                            stellar_account: row.get("stellar_account"),
-                            amount: row.get("amount"),
-                            asset_code: row.get("asset_code"),
-                            status: row.get("status"),
-                            created_at: row.get("created_at"),
-                            updated_at: row.get("updated_at"),
-                            anchor_transaction_id: row.get("anchor_transaction_id"),
-                            callback_type: row.get("callback_type"),
-                            callback_status: row.get("callback_status"),
-                            settlement_id: row.get("settlement_id"),
-                            memo: row.get("memo"),
-                            memo_type: row.get("memo_type"),
-                            metadata: row.get("metadata"),
-                            trace_id: None,
-                        };
+            let mut batch = String::new();
+            let mut last_row_id: Option<uuid::Uuid> = None;
 
                         last_id = Some(tx.id);
 
@@ -320,13 +306,40 @@ fn create_csv_stream(
                         yield Ok(csv_line);
                     }
                     Err(e) => {
-                        yield Err(e);
+                        yield Err(AppError::Database(e));
+                        return;
+                    }
+                };
+                last_row_id = Some(tx.id);
+
+                let csv_row = TransactionCsvRow::from(&tx);
+                let mut wtr = Writer::from_writer(vec![]);
+                if let Err(e) = wtr.serialize(&csv_row) {
+                    yield Err(AppError::Internal(format!("CSV serialization failed: {e}")));
+                    return;
+                }
+                let data = match wtr.into_inner() {
+                    Ok(data) => data,
+                    Err(e) => {
+                        yield Err(AppError::Internal(format!("CSV writer failed: {e}")));
+                        return;
+                    }
+                };
+                match String::from_utf8(data) {
+                    Ok(s) => batch.push_str(&s),
+                    Err(e) => {
+                        yield Err(AppError::Internal(format!("CSV encoding failed: {e}")));
                         return;
                     }
                 }
             }
 
-            if !batch_has_rows {
+            // Emit the batch incrementally so memory stays bounded by BATCH_SIZE.
+            yield Ok(batch);
+
+            last_id = last_row_id;
+
+            if (rows.len() as i64) < BATCH_SIZE {
                 break;
             }
         }
@@ -345,9 +358,12 @@ fn create_json_stream(
 
     Box::pin(async_stream::stream! {
         let mut last_id: Option<uuid::Uuid> = None;
+        let mut first = true;
+
+        // Open the JSON array
+        yield Ok("[".to_string());
 
         loop {
-            // Build base query with filters
             let (where_clause, params) = build_filter_conditions(&from, &to, &status, &asset_code);
 
             let mut sql = format!(
@@ -357,7 +373,6 @@ fn create_json_stream(
                  FROM transactions {where_clause}"
             );
 
-            // Add cursor and limit
             if let Some(id) = last_id {
                 if where_clause.is_empty() {
                     sql = format!("{sql} WHERE id > '{id}' ORDER BY id ASC LIMIT {BATCH_SIZE}");
@@ -369,169 +384,127 @@ fn create_json_stream(
             }
 
             let mut query = sqlx::query(&sql);
-
-            // Bind parameters
-            for param in params.iter() {
-                match param {
-                    FilterValue::String(s) => {
-                        query = query.bind(s.clone());
-                    }
-                    FilterValue::DateTime(dt) => {
-                        query = query.bind(*dt);
-                    }
-                }
+            for param in &params {
+                query = match param {
+                    FilterValue::String(s) => query.bind(s),
+                    FilterValue::DateTime(dt) => query.bind(dt),
+                };
             }
 
-            let mut rows = query.fetch(&*pool_clone);
+            let rows = match query.fetch_all(pool_clone.as_ref()).await {
+                Ok(rows) => rows,
+                Err(e) => {
+                    yield Err(AppError::Database(e));
+                    return;
+                }
+            };
 
-            let mut batch_has_rows = false;
+            if rows.is_empty() {
+                break;
+            }
 
-            while let Some(row) = rows.next().await {
-                match row {
-                    Ok(row) => {
-                        batch_has_rows = true;
-                        let tx = Transaction {
-                            id: row.get("id"),
-                            stellar_account: row.get("stellar_account"),
-                            amount: row.get("amount"),
-                            asset_code: row.get("asset_code"),
-                            status: row.get("status"),
-                            created_at: row.get("created_at"),
-                            updated_at: row.get("updated_at"),
-                            anchor_transaction_id: row.get("anchor_transaction_id"),
-                            callback_type: row.get("callback_type"),
-                            callback_status: row.get("callback_status"),
-                            settlement_id: row.get("settlement_id"),
-                            memo: row.get("memo"),
-                            memo_type: row.get("memo_type"),
-                            metadata: row.get("metadata"),
-                            trace_id: None,
-                        };
+            let mut batch = String::new();
+            let mut last_row_id: Option<uuid::Uuid> = None;
 
-                        last_id = Some(tx.id);
-
-                        let json_row = TransactionJsonRow::from(&tx);
-                        let json_line = serde_json::to_string(&json_row).unwrap();
-                        yield Ok(json_line);
-                    }
+            for row in &rows {
+                let tx = match Transaction::from_row(row) {
+                    Ok(tx) => tx,
                     Err(e) => {
-                        yield Err(e);
+                        yield Err(AppError::Database(e));
                         return;
                     }
+                };
+                last_row_id = Some(tx.id);
+
+                let json_row = TransactionJsonRow::from(&tx);
+                let serialized = match serde_json::to_string(&json_row) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        yield Err(AppError::Internal(format!("JSON serialization failed: {e}")));
+                        return;
+                    }
+                };
+
+                if !first {
+                    batch.push(',');
                 }
+                first = false;
+                batch.push_str(&serialized);
             }
 
-            if !batch_has_rows {
+            yield Ok(batch);
+
+            last_id = last_row_id;
+
+            if (rows.len() as i64) < BATCH_SIZE {
                 break;
             }
         }
+
+        // Close the JSON array
+        yield Ok("]".to_string());
     })
 }
 
-/// Helper function to convert a stream of strings into an Axum response
-/// Note: For production with 100k+ rows, you'd want to use true streaming.
-/// This implementation uses cursor-based pagination in the query but collects
-/// the final result. For true streaming, you'd need to use a different approach.
-async fn stream_to_response<S>(
-    stream: S,
-    content_type: &str,
-    filename: &str,
-) -> Result<impl IntoResponse, AppError>
-where
-    S: Stream<Item = Result<String, sqlx::Error>> + Send + 'static,
-{
-    use futures::stream::StreamExt;
+/// Export transactions as CSV or JSON, streaming rows to the client.
+///
+/// Rows are fetched in cursor-based batches and written incrementally so
+/// memory use does not scale with the total export size. If an error occurs
+/// mid-stream the response body is terminated with an error marker rather
+/// than silently truncating a success response.
+pub async fn export_transactions(
+    State(pool): State<Arc<PgPool>>,
+    Query(query): Query<ExportQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    query.validate()?;
 
-    // Collect all data from the stream
-    let mut all_data = String::new();
-    // Pin the stream to allow polling
-    let mut pinned_stream = Box::pin(stream);
-    while let Some(result) = pinned_stream.next().await {
-        match result {
-            Ok(s) => all_data.push_str(&s),
-            Err(_) => break,
-        }
-    }
+    let format = query.format.to_lowercase();
 
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
-        HeaderValue::from_str(content_type).unwrap(),
+        HeaderValue::from_static(if format == "csv" {
+            "text/csv; charset=utf-8"
+        } else {
+            "application/json; charset=utf-8"
+        }),
     );
     headers.insert(
         header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=\"{filename}\"")).unwrap(),
+        HeaderValue::from_static(if format == "csv" {
+            "attachment; filename=\"transactions.csv\""
+        } else {
+            "attachment; filename=\"transactions.json\""
+        }),
     );
 
-    Ok((StatusCode::OK, headers, all_data))
-}
+    let stream: Pin<Box<dyn Stream<Item = Result<String, AppError>> + Send>> = if format == "csv" {
+        create_csv_stream(
+            pool,
+            query.from.clone(),
+            query.to.clone(),
+            query.status.clone(),
+            query.asset_code.clone(),
+        )
+    } else {
+        create_json_stream(
+            pool,
+            query.from.clone(),
+            query.to.clone(),
+            query.status.clone(),
+            query.asset_code.clone(),
+        )
+    };
 
-/// Export transactions as CSV with true streaming
-pub async fn export_transactions_csv(
-    State(state): State<crate::ApiState>,
-    Query(query): Query<ExportQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    query.validate()?;
-    let pool = Arc::new(state.app_state.db);
-    let from = query.from.clone();
-    let to = query.to.clone();
-    let status = query.status.clone();
-    let asset_code = query.asset_code.clone();
-
-    let stream = create_csv_stream(pool, from, to, status, asset_code);
-
-    // Generate filename with current date
-    let filename = format!("transactions_{}.csv", Utc::now().format("%Y-%m"));
-
-    stream_to_response(stream, "text/csv", &filename).await
-}
-
-/// Export transactions as JSON with true streaming (JSON Lines format)
-pub async fn export_transactions_json(
-    State(state): State<crate::ApiState>,
-    Query(query): Query<ExportQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    query.validate()?;
-    let pool = Arc::new(state.app_state.db);
-    let from = query.from.clone();
-    let to = query.to.clone();
-    let status = query.status.clone();
-    let asset_code = query.asset_code.clone();
-
-    let stream = create_json_stream(pool, from, to, status, asset_code);
-
-    // Generate filename with current date
-    let filename = format!("transactions_{}.json", Utc::now().format("%Y-%m"));
-
-    stream_to_response(stream, "application/json", &filename).await
-}
-
-/// Main export handler that routes to CSV or JSON based on format parameter
-pub async fn export_transactions(
-    State(state): State<crate::ApiState>,
-    Query(query): Query<ExportQuery>,
-) -> Result<impl IntoResponse, AppError> {
-    query.validate()?;
-    let pool = Arc::new(state.app_state.db);
-    let from = query.from.clone();
-    let to = query.to.clone();
-    let status = query.status.clone();
-    let asset_code = query.asset_code.clone();
-    let format = query.format.clone();
-
-    match format.to_lowercase().as_str() {
-        "json" => {
-            let stream = create_json_stream(pool, from, to, status, asset_code);
-            let filename = format!("transactions_{}.json", Utc::now().format("%Y-%m"));
-            stream_to_response(stream, "application/json", &filename).await
+    // Map stream errors into a clear failure marker appended to the body so
+    // clients can distinguish a truncated success from a real failure.
+    let body_stream = stream.map(|item| match item {
+        Ok(chunk) => Ok::<_, std::io::Error>(axum::body::Bytes::from(chunk)),
+        Err(e) => {
+            tracing::error!(error = %e, "export stream failed mid-flight");
+            Ok(axum::body::Bytes::from(format!("\n# export failed: {e}\n")))
         }
-        _ => {
-            let stream = create_csv_stream(pool, from, to, status, asset_code);
-            let filename = format!("transactions_{}.csv", Utc::now().format("%Y-%m"));
-            stream_to_response(stream, "text/csv", &filename).await
-        }
-    }
-}
+    });
 
 #[cfg(test)]
 mod tests {
