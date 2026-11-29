@@ -226,6 +226,16 @@ impl Config {
 
         let use_vault = env::var("VAULT_ROLE_ID").is_ok() && env::var("VAULT_SECRET_ID").is_ok();
 
+        // Report every missing required key at once instead of failing on the
+        // first `env::var(..)?` below, so a new contributor fixes them in one go.
+        let missing = missing_required_keys(use_vault, |key| env::var(key).is_ok());
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "missing required environment variables: {}",
+                missing.join(", ")
+            );
+        }
+
         let (database_url, anchor_webhook_secret) = if use_vault {
             let secrets = SecretsManager::new().await?;
             let db_password = secrets.get_db_password().await?;
