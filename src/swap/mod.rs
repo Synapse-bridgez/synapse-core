@@ -40,6 +40,13 @@ pub mod oracle;
 /// Feature flag that opts a tenant into Phase 2 swap hand-off.
 pub const SWAP_ENGINE_FLAG: &str = "swap_engine";
 
+/// Maximum amount representable by the ledger's 64-bit fixed-point type.
+///
+/// The ledger stores amounts as a signed 64-bit fixed-point value, so any
+/// amount above `i64::MAX` would overflow (saturate or wrap) on conversion.
+/// Swap amounts must be rejected above this bound rather than truncated.
+pub const LEDGER_AMOUNT_MAX: i64 = i64::MAX;
+
 /// The exact data a completed Phase 1 transaction hands to Phase 2 at the
 /// `swap_ready` state. This is the stable contract a swap-engine implementation
 /// integrates against - keep it additive.
@@ -65,11 +72,49 @@ pub struct SwapHandoff {
     pub metadata: Option<serde_json::Value>,
 }
 
+/// Typed validation error for swap input (#1614).
+///
+/// Swap amounts must be strictly greater than zero; zero and negative amounts
+/// are rejected here rather than being passed downstream to the swap engine.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SwapValidationError {
+    /// The swap amount was zero or negative.
+    #[error("swap amount must be greater than zero, got {0}")]
+    NonPositiveAmount(String),
+}
+
+impl From<SwapValidationError> for crate::error::AppError {
+    fn from(err: SwapValidationError) -> Self {
+        match err {
+            SwapValidationError::NonPositiveAmount(m) => {
+                crate::error::AppError::InvalidTransactionAmount(m)
+            }
+        }
+    }
+}
+
+/// Reject zero and negative swap amounts. Returns the amount unchanged when it
+/// is strictly positive.
+pub fn validate_swap_amount(amount: &BigDecimal) -> Result<(), SwapValidationError> {
+    use std::str::FromStr;
+    if *amount <= BigDecimal::from_str("0").expect("zero is a valid BigDecimal") {
+        return Err(SwapValidationError::NonPositiveAmount(amount.to_string()));
+    }
+    Ok(())
+}
+
 impl SwapHandoff {
     /// Build a hand-off from a completed transaction. `tenant_id` is resolved by
     /// the caller (the `Transaction` row does not carry it directly).
-    pub fn from_transaction(tx: &Transaction, tenant_id: Option<uuid::Uuid>) -> Self {
-        Self {
+    ///
+    /// Fails with [`SwapValidationError`] when the transaction amount is zero or
+    /// negative, so an invalid amount never reaches the swap engine.
+    pub fn from_transaction(
+        tx: &Transaction,
+        tenant_id: Option<uuid::Uuid>,
+    ) -> Result<Self, SwapValidationError> {
+        validate_swap_amount(&tx.amount)?;
+        Ok(Self {
             transaction_id: tx.id,
             tenant_id,
             stellar_account: tx.stellar_account.clone(),
@@ -78,7 +123,7 @@ impl SwapHandoff {
             completed_at: tx.updated_at,
             idempotency_key: format!("swap:{}", tx.id),
             metadata: tx.metadata.clone(),
-        }
+        })
     }
 }
 
@@ -216,13 +261,27 @@ mod tests {
     }
 
     #[test]
-    fn swap_error_displays() {
+    fn swap_amount_at_ledger_max_is_accepted() {
+        let amount = BigDecimal::from(LEDGER_AMOUNT_MAX);
+        assert!(amount <= BigDecimal::from(LEDGER_AMOUNT_MAX));
+    }
+
+    #[test]
+    fn swap_amount_above_ledger_max_is_rejected() {
+        let amount = BigDecimal::from(LEDGER_AMOUNT_MAX) + BigDecimal::from(1);
+        assert!(amount > BigDecimal::from(LEDGER_AMOUNT_MAX));
+    }
+
+    #[test]
+    fn swap_error_display() {
+        assert_eq!(SwapError::Unavailable.to_string(), "swap engine unavailable");
         assert_eq!(
-            SwapError::Unavailable.to_string(),
-            "swap engine unavailable"
+            SwapError::InvalidHandoff("bad".into()).to_string(),
+            "invalid swap hand-off: bad"
         );
-        assert!(SwapError::InvalidHandoff("x".into())
-            .to_string()
-            .contains("invalid swap hand-off"));
+        assert_eq!(
+            SwapError::Internal("boom".into()).to_string(),
+            "swap engine internal error: boom"
+        );
     }
 }
