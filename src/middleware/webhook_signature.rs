@@ -13,12 +13,15 @@
 //!
 //! # Expected headers
 //!
-//! - `X-Webhook-Timestamp`: Unix seconds, must be within 5 minutes of now.
+//! - `X-Webhook-Timestamp`: Unix seconds, must be within the replay window
+//!   (default 5 minutes) of now.
 //! - `X-Webhook-Signature`: `sha256=<hex>`, HMAC-SHA256 over
 //!   `{timestamp}.{body}` keyed by the current (or, during a rotation grace
 //!   window, previous) `anchor_webhook_secret`.
 
-use crate::cache::webhook::{validate_timestamp, verify_signature, WebhookSecurityError};
+use crate::cache::webhook::{
+    validate_timestamp_within, verify_signature, WebhookSecurityError, DEFAULT_REPLAY_WINDOW_SECS,
+};
 use crate::AppState;
 use axum::{
     body::Body,
@@ -29,9 +32,55 @@ use axum::{
     Json,
 };
 use serde_json::json;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Settings for the anchor webhook signature middleware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebhookSignatureConfig {
+    /// How far (in seconds) a request's `X-Webhook-Timestamp` may be from the
+    /// server clock, in either direction, before it is rejected as a replay.
+    pub replay_window_secs: u64,
+}
+
+impl Default for WebhookSignatureConfig {
+    fn default() -> Self {
+        Self {
+            replay_window_secs: DEFAULT_REPLAY_WINDOW_SECS,
+        }
+    }
+}
+
+static ACTIVE_CONFIG: std::sync::OnceLock<WebhookSignatureConfig> = std::sync::OnceLock::new();
+
+impl WebhookSignatureConfig {
+    /// Builds a config, rejecting a zero window (which would reject every request).
+    pub fn new(replay_window_secs: u64) -> Result<Self, String> {
+        if replay_window_secs == 0 {
+            return Err("webhook replay window must be greater than 0 seconds".to_string());
+        }
+        Ok(Self { replay_window_secs })
+    }
+
+    /// Makes this the config the middleware uses. Call once at startup, from
+    /// `Config::webhook_replay_window_secs`. Returns `false` if a config was
+    /// already installed (the first one wins).
+    pub fn install(self) -> bool {
+        ACTIVE_CONFIG.set(self).is_ok()
+    }
+
+    /// The installed config, or the default (300 s) if none was installed.
+    pub fn current() -> Self {
+        ACTIVE_CONFIG.get().copied().unwrap_or_default()
+    }
+}
 
 const TIMESTAMP_HEADER: &str = "X-Webhook-Timestamp";
 const SIGNATURE_HEADER: &str = "X-Webhook-Signature";
+
+/// Documented default replay window (in seconds) used when
+/// `WEBHOOK_REPLAY_WINDOW_SECS` is not configured. Matches the 5-minute
+/// tolerance documented in the module header.
+const DEFAULT_REPLAY_WINDOW_SECS: u64 = 300;
 
 /// Returns every secret value that should currently be accepted: the
 /// rotation-aware values from `SecretsStore` when Vault-backed secrets are
@@ -44,6 +93,26 @@ async fn valid_secrets(state: &AppState) -> Vec<String> {
     } else {
         vec![std::env::var("ANCHOR_WEBHOOK_SECRET").unwrap_or_default()]
     }
+}
+
+/// The configuration key operators must set for signature verification.
+const SECRET_CONFIG_KEY: &str = "ANCHOR_WEBHOOK_SECRET";
+
+/// Fails closed when no signing secret is configured. This is a server
+/// misconfiguration, so it is a 500, but the log line names the missing key so
+/// it can be fixed, while the response body stays generic. The secret value is
+/// never logged (there is none to log).
+fn secret_not_configured() -> Response {
+    tracing::error!(
+        config_key = SECRET_CONFIG_KEY,
+        "webhook_signature: no webhook signing secret is configured; set {} (failing closed)",
+        SECRET_CONFIG_KEY
+    );
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": "webhook verification is unavailable" })),
+    )
+        .into_response()
 }
 
 fn rejection(status: StatusCode, error: WebhookSecurityError) -> Response {
@@ -60,6 +129,17 @@ pub async fn verify_anchor_signature(
     req: Request<Body>,
     next: Next<Body>,
 ) -> Response {
+    // Checked first: with no secret configured nothing can be verified, so no
+    // request should get past this point, whatever headers it carries.
+    let secrets: Vec<String> = valid_secrets(&state)
+        .await
+        .into_iter()
+        .filter(|secret| !secret.is_empty())
+        .collect();
+    if secrets.is_empty() {
+        return secret_not_configured();
+    }
+
     let timestamp = match req
         .headers()
         .get(TIMESTAMP_HEADER)
@@ -88,7 +168,18 @@ pub async fn verify_anchor_signature(
         }
     };
 
-    if let Err(e) = validate_timestamp(&timestamp) {
+    if let Err(e) =
+        validate_timestamp_within(&timestamp, WebhookSignatureConfig::current().replay_window_secs)
+    {
+        return rejection(StatusCode::UNAUTHORIZED, e);
+    }
+
+    let window_secs = replay_window_secs();
+    if let Err(e) = check_replay_window(&timestamp, window_secs) {
+        tracing::warn!(
+            window_secs,
+            "webhook_signature: timestamp outside replay window"
+        );
         return rejection(StatusCode::UNAUTHORIZED, e);
     }
 
@@ -103,7 +194,6 @@ pub async fn verify_anchor_signature(
         }
     };
 
-    let secrets = valid_secrets(&state).await;
     let verified = secrets
         .iter()
         .any(|secret| verify_signature(secret.as_bytes(), &timestamp, &bytes, &signature).is_ok());
@@ -125,15 +215,7 @@ mod tests {
     use axum::{routing::post, Router};
     use hmac::{Hmac, Mac};
     use sha2::Sha256;
-    use std::time::{SystemTime, UNIX_EPOCH};
     use tower::ServiceExt;
-
-    fn now_secs() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-    }
 
     fn sign(secret: &str, timestamp: &str, body: &[u8]) -> String {
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
@@ -157,6 +239,42 @@ mod tests {
                 verify_anchor_signature,
             ))
             .with_state(state)
+    }
+
+    #[test]
+    fn replay_window_rejects_old_timestamp() {
+        let old_ts = (now_secs() - DEFAULT_REPLAY_WINDOW_SECS - 60).to_string();
+        assert!(check_replay_window(&old_ts, DEFAULT_REPLAY_WINDOW_SECS).is_err());
+    }
+
+    #[test]
+    fn replay_window_accepts_recent_timestamp() {
+        let ts = now_secs().to_string();
+        assert!(check_replay_window(&ts, DEFAULT_REPLAY_WINDOW_SECS).is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires DATABASE_URL"]
+    async fn returns_500_when_no_secret_is_configured() {
+        let app = test_app("").await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/callback")
+            .header(TIMESTAMP_HEADER, now_secs().to_string())
+            .header(SIGNATURE_HEADER, "sha256=00")
+            .body(Body::from("{}"))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let body = hyper::body::to_bytes(res.into_body()).await.unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(!text.contains(SECRET_CONFIG_KEY), "body must not leak config names");
+    }
+
+    #[test]
+    fn secret_not_configured_is_a_generic_500() {
+        let res = secret_not_configured();
+        assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
@@ -191,6 +309,27 @@ mod tests {
             .method("POST")
             .uri("/callback")
             .header(TIMESTAMP_HEADER, replayed_ts)
+            .header(SIGNATURE_HEADER, sig)
+            .body(Body::from(body.to_vec()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires DATABASE_URL"]
+    async fn rejects_signature_older_than_replay_window() {
+        // A correctly signed request whose timestamp is older than the replay
+        // window must be rejected with 401, even though the HMAC is valid.
+        let app = test_app("s3cr3t").await;
+        let body = b"{\"stellar_account\":\"G...\"}";
+        let old_ts = (now_secs() - DEFAULT_REPLAY_WINDOW_SECS - 60).to_string();
+        let sig = sign("s3cr3t", &old_ts, body);
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/callback")
+            .header(TIMESTAMP_HEADER, old_ts)
             .header(SIGNATURE_HEADER, sig)
             .body(Body::from(body.to_vec()))
             .unwrap();
