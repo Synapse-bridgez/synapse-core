@@ -215,4 +215,25 @@ mod tests {
         let pagination = CursorPagination::new(None, None, None, Some(20)).unwrap();
         assert!(pagination.is_backward());
     }
+
+    #[test]
+    fn test_empty_page_has_no_next_cursor() {
+        let empty: Vec<String> = Vec::new();
+        let next = CursorPagination::next_cursor(empty.last(), |v| {
+            CursorPagination::encode_cursor(v)
+        });
+        assert!(next.is_none());
+    }
+
+    #[test]
+    fn test_non_empty_page_has_next_cursor() {
+        let rows = vec!["transaction:1".to_string()];
+        let next = CursorPagination::next_cursor(rows.last(), |v| {
+            CursorPagination::encode_cursor(v)
+        });
+        assert_eq!(
+            next,
+            Some(CursorPagination::encode_cursor("transaction:1"))
+        );
+    }
 }
