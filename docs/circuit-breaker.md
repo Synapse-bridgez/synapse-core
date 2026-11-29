@@ -122,4 +122,59 @@ cargo test --bin synapse-core stellar::client::tests::test_circuit_breaker
 - `load_from_redis()` restores a persisted state; call it at startup if the state should survive restarts.
 - `get_state()` returns a snapshot (`state`, `opened_at`, `failure_count`, `last_error`) for health checks and metrics.
 
-See [ADR-002](adr/002-circuit-breaker.md) for the original design.
+- Failure threshold: 5 consecutive failures
+- Reset timeout: 60 seconds
+- Backoff strategy: Exponential (10s to 60s)
+
+### Custom Configuration
+
+```rust
+use std::time::Duration;
+
+let client = HorizonClient::with_circuit_breaker_config(
+    "https://horizon-testnet.stellar.org".to_string(),
+    3,                              // failure_threshold: open after 3 failures
+    Duration::from_secs(30),        // reset_timeout: try again after 30s
+);
+```
+
+## Error Handling
+
+When the circuit breaker is open, API calls return:
+
+```rust
+Err(HorizonError::CircuitBreakerOpen)
+```
+
+This allows the application to:
+- Return appropriate error responses to users
+- Implement fallback logic
+- Avoid wasting resources on doomed requests
+
+## Implementation Details
+
+- Uses the `failsafe` crate for circuit breaker logic
+- Wraps all `HorizonClient` API calls automatically
+- Thread-safe and can be cloned across async tasks
+- Consecutive failures policy: opens after N consecutive failures
+- Exponential backoff: gradually increases wait time between retry attempts
+
+## Future Enhancements
+
+- Expose circuit breaker state via metrics endpoint (see Issue #14)
+- Add configurable failure predicates (e.g., only count 5xx errors)
+- Implement custom instrumentation for logging state transitions
+>>>>>>> refs/remotes/origin/feature/issue-18-circuit-breaker
+
+### Error contract for callers of the Redis-backed breaker
+
+`CircuitBreaker::call` returns:
+
+| Situation | Result |
+|-----------|--------|
+| Breaker closed, call succeeds | `Ok(value)` |
+| Breaker closed, call fails | the call's own error, unchanged |
+| Breaker open, reset timeout not elapsed | `CircuitBreakerError::Open` (the call is not made) |
+| Half-open probe fails | `CircuitBreakerError::ProbeFailed`, with the probe's error as its `source()` |
+
+A failed half-open probe is still recorded and re-opens the breaker exactly as before; only the error returned changes. Callers can downcast to `CircuitBreakerError` to tell "the breaker is open" apart from "the downstream failed", and walk `source()` on `ProbeFailed` for the downstream cause.
