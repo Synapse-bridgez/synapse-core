@@ -22,6 +22,31 @@ pub struct HealthResponse {
     pub dependencies: HashMap<String, DependencyStatus>,
 }
 
+impl HealthResponse {
+    /// Render the health response as a JSON body for assistive tools.
+    ///
+    /// The JSON includes a top-level `status` field and a `checks` map so
+    /// screen readers and other clients can parse the overall state.
+    pub fn to_json(&self) -> String {
+        let checks: HashMap<&String, &DependencyStatus> = self.dependencies.iter().collect();
+        let payload = serde_json::json!({
+            "status": self.status,
+            "version": self.version,
+            "uptime_seconds": self.uptime_seconds,
+            "checks": checks,
+        });
+        payload.to_string()
+    }
+
+    /// Render the health response as a plain-text fallback.
+    pub fn to_plain_text(&self) -> String {
+        format!(
+            "status: {}\nversion: {}\nuptime_seconds: {}\n",
+            self.status, self.version, self.uptime_seconds
+        )
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DependencyStatus {
