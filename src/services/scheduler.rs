@@ -54,6 +54,7 @@ impl JobScheduler {
         job: Box<dyn Job>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let name = job.name().to_string();
+        let schedule = job.schedule().to_string();
 
         // Validate and cache the parsed cron expression (issue #1714).
         let parsed = Schedule::from_str(job.schedule())
@@ -345,5 +346,25 @@ mod tests {
         scheduler.register_job(Box::new(test_job)).await.unwrap();
 
         assert_eq!(scheduler.jobs.lock().await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_register_job_invalid_cron_returns_error() {
+        let scheduler = JobScheduler::new();
+
+        let bad_job = TestJob::new("broken_job", "not a cron expression");
+        let result = scheduler.register_job(Box::new(bad_job)).await;
+
+        let err = result.expect_err("invalid cron expression must fail registration");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("broken_job"),
+            "error should name the job: {msg}"
+        );
+        assert!(
+            msg.contains("not a cron expression"),
+            "error should include the expression: {msg}"
+        );
+        assert_eq!(scheduler.jobs.lock().await.len(), 0);
     }
 }
