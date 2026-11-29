@@ -180,24 +180,37 @@ pub mod offset;
 pub use cursor::CursorPagination;
 pub use offset::OffsetPagination;
 
-/// Pagination metadata exposed to GraphQL clients.
+/// Cursor pagination arguments as they arrive from a GraphQL query.
 ///
-/// The optional `description` field carries a human-readable summary of the
-/// current page (range and total count when available) so that screen readers
-/// can announce pagination boundaries. It is optional so existing clients that
-/// do not select it are unaffected.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PageInfo {
-    /// Whether more items exist after this page
-    pub has_next_page: bool,
-    /// Whether more items exist before this page
-    pub has_previous_page: bool,
-    /// Cursor of the first item in this page
-    pub start_cursor: Option<String>,
-    /// Cursor of the last item in this page
-    pub end_cursor: Option<String>,
-    /// Human-readable, screen-reader friendly summary of this page
-    pub description: Option<String>,
+/// `first` pages forward (usually with `after`) and `last` pages backward
+/// (usually with `before`). Setting both is ambiguous, so [`validate`](Self::validate)
+/// rejects it with a GraphQL validation error at the input layer, before the
+/// cursor or offset implementations ever see it.
+#[derive(Debug, Clone, Default, async_graphql::InputObject)]
+pub struct PaginationArgs {
+    /// Number of items to return, counting forward from `after`.
+    pub first: Option<i32>,
+    /// Number of items to return, counting backward from `before`.
+    pub last: Option<i32>,
+    /// Return items after this cursor.
+    pub after: Option<String>,
+    /// Return items before this cursor.
+    pub before: Option<String>,
+}
+
+impl PaginationArgs {
+    /// Rejects `first` and `last` set together. The error has
+    /// `extensions.code = "VALIDATION_ERROR"` and names both fields.
+    pub fn validate(&self) -> async_graphql::Result<()> {
+        if self.first.is_some() && self.last.is_some() {
+            return Err(crate::graphql::error::GraphQlError::Validation(
+                "Invalid pagination: 'first' and 'last' cannot both be set; use 'first'                  (with 'after') to page forward or 'last' (with 'before') to page backward"
+                    .to_string(),
+            )
+            .into_gql_error());
+        }
+        Ok(())
+    }
 }
 
 /// Maximum allowed page size
