@@ -12,6 +12,62 @@ use uuid::Uuid;
 
 use crate::{error::AppError, AppState};
 
+/// Longest tenant id accepted from a request header.
+pub const TENANT_ID_MAX_LEN: usize = 128;
+
+/// A tenant identifier taken from a request header such as `X-Tenant-Id`.
+///
+/// Parsing rules (also described in `docs/tenant-rls-request-path.md`):
+/// surrounding whitespace is trimmed, the result must not be empty, must be at
+/// most [`TENANT_ID_MAX_LEN`] characters, and must not contain whitespace or
+/// control characters. This only checks the shape of the value; it does not
+/// prove that the tenant exists or that the caller may act for it.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TenantId(String);
+
+impl TenantId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for TenantId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Error returned when a string is not a valid [`TenantId`]. It names the
+/// offending input so logs show what was rejected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid tenant id {input:?}: {reason}")]
+pub struct ParseTenantIdError {
+    pub input: String,
+    pub reason: &'static str,
+}
+
+impl std::str::FromStr for TenantId {
+    type Err = ParseTenantIdError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        let reject = |reason: &'static str| ParseTenantIdError {
+            input: s.to_string(),
+            reason,
+        };
+        if trimmed.is_empty() {
+            return Err(reject("must not be empty"));
+        }
+        if trimmed.chars().count() > TENANT_ID_MAX_LEN {
+            return Err(reject("is too long"));
+        }
+        if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(reject("must not contain whitespace or control characters"));
+        }
+        Ok(TenantId(trimmed.to_string()))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct TenantConfig {
     pub tenant_id: Uuid,
