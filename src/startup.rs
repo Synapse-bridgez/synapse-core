@@ -87,24 +87,30 @@ pub async fn validate_environment(config: &Config, pool: &PgPool) -> Result<Vali
 }
 
 fn validate_env_vars(config: &Config) -> Result<()> {
+    // Collect every problem, then fail once, so all of them can be fixed in a
+    // single pass instead of one restart per key.
+    let mut problems: Vec<String> = Vec::new();
+
     if config.database_url.is_empty() {
-        anyhow::bail!("DATABASE_URL is empty");
+        problems.push("DATABASE_URL is empty".to_string());
     }
     if config.stellar_horizon_url.is_empty() {
-        anyhow::bail!("STELLAR_HORIZON_URL is empty");
+        problems.push("STELLAR_HORIZON_URL is empty".to_string());
+    } else if let Err(e) = url::Url::parse(&config.stellar_horizon_url) {
+        problems.push(format!("STELLAR_HORIZON_URL is not a valid URL: {e}"));
     }
     if config.redis_url.is_empty() {
-        anyhow::bail!("REDIS_URL is empty");
+        problems.push("REDIS_URL is empty".to_string());
     }
     if config.server_port == 0 {
-        anyhow::bail!("SERVER_PORT must be greater than 0");
+        problems.push("SERVER_PORT must be greater than 0".to_string());
     }
 
-    // Validate URL formats
-    url::Url::parse(&config.stellar_horizon_url)
-        .context("STELLAR_HORIZON_URL is not a valid URL")?;
-
-    Ok(())
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("invalid configuration: {}", problems.join("; "))
+    }
 }
 
 async fn validate_database(pool: &PgPool) -> Result<()> {
@@ -201,7 +207,7 @@ mod tests {
         Config {
             app_env: crate::config::AppEnv::Development,
             server_port: 3000,
-            database_url: "postgres://localhost:5432/test".to_string(),
+            database_url: crate::config::DatabaseUrl::parse("postgres://localhost:5432/test").unwrap(),
             database_replica_url: None,
             backup_database_url: None,
             stellar_horizon_url: "https://horizon-testnet.stellar.org".to_string(),
@@ -219,6 +225,7 @@ mod tests {
             otlp_endpoint: None,
             cors_allowed_origins: vec![],
             max_pending_queue: 10000,
+            webhook_replay_window_secs: 300,
             db_min_connections: 5,
             db_max_connections: 50,
             db_statement_timeout_ms: 30000,
@@ -237,13 +244,10 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_env_vars_empty_database_url() {
-        let config = Config {
-            database_url: String::new(),
-            ..test_config_base()
-        };
-
-        assert!(validate_env_vars(&config).is_err());
+    fn test_empty_database_url_is_rejected_when_the_config_is_built() {
+        // An empty URL can no longer be put into a Config: DatabaseUrl refuses
+        // it at construction, so validate_env_vars never sees one.
+        assert!(crate::config::DatabaseUrl::parse("").is_err());
     }
 
     #[test]

@@ -65,6 +65,11 @@ pub struct ApiDoc;
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let config = config::Config::load().await?;
+    synapse_core::middleware::webhook_signature::WebhookSignatureConfig::new(
+        config.webhook_replay_window_secs,
+    )
+    .map_err(|e| anyhow::anyhow!(e))?
+    .install();
 
     // Setup logging + OpenTelemetry tracing layer
     let env_filter =
@@ -517,7 +522,7 @@ async fn serve(
     let backup_database_url = config
         .backup_database_url
         .clone()
-        .unwrap_or_else(|| config.database_url.clone());
+        .unwrap_or_else(|| config.database_url.as_str().to_string());
     let backup_service = std::sync::Arc::new(synapse_core::services::BackupService::new(
         backup_database_url,
         std::path::PathBuf::from(&config.backup_dir),
