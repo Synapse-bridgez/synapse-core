@@ -1,6 +1,42 @@
-use sqlx::{postgres::PgPoolOptions, PgPool};
-use std::{sync::Arc, time::Duration};
+use sqlx::{pool::PoolConnection, postgres::PgPoolOptions, PgPool, Postgres};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::sync::RwLock;
+
+/// How long a pool waits for a free connection before giving up.
+const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A connection could not be acquired from a pool.
+///
+/// Carries what an operator needs to tell "the pool is too small" from "the
+/// database is down": how long the caller waited, the pool's configured
+/// maximum, and the original `sqlx` error as the `source`.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "failed to acquire a database connection after waiting {waited:?}      (max_connections={max_connections}): {source}"
+)]
+pub struct PoolAcquireError {
+    pub waited: Duration,
+    pub max_connections: u32,
+    #[source]
+    pub source: sqlx::Error,
+}
+
+/// Acquires a connection from `pool`, reporting the wait time and pool limit
+/// (and keeping the `sqlx` error as the source) if that fails. The acquisition
+/// itself and its timeout are the pool's own.
+pub async fn acquire_with_context(
+    pool: &PgPool,
+) -> Result<PoolConnection<Postgres>, PoolAcquireError> {
+    let started = Instant::now();
+    pool.acquire().await.map_err(|source| PoolAcquireError {
+        waited: started.elapsed(),
+        max_connections: pool.options().get_max_connections(),
+        source,
+    })
+}
 
 #[derive(Clone)]
 pub struct PoolManager {
@@ -121,41 +157,17 @@ impl PoolManager {
         &self.primary
     }
 
-    /// Return pool statistics, serving a cached snapshot when it is still
-    /// within the configured TTL window. This avoids a fresh statistics query
-    /// on every health probe under load.
-    pub async fn stats(&self) -> PoolStats {
-        {
-            let cache = self.stats_cache.read().await;
-            if cache.is_fresh(self.stats_ttl) {
-                if let Some(snapshot) = &cache.snapshot {
-                    return snapshot.clone();
-                }
-            }
-        }
-
-        let snapshot = self.query_stats();
-
-        let mut cache = self.stats_cache.write().await;
-        cache.snapshot = Some(snapshot.clone());
-        cache.fetched_at = Some(std::time::Instant::now());
-        snapshot
+    /// Acquires a connection from the primary pool, with wait time and pool
+    /// limits in the error if the pool is exhausted.
+    pub async fn acquire_write(&self) -> Result<PoolConnection<Postgres>, PoolAcquireError> {
+        acquire_with_context(&self.primary).await
     }
 
-    fn query_stats(&self) -> PoolStats {
-        let primary = self.primary.size();
-        let primary_idle = self.primary.num_idle().max(0) as u32;
-        let (replica_size, replica_idle) = match &self.replica {
-            Some(replica) => (replica.size(), replica.num_idle().max(0) as u32),
-            None => (0, 0),
-        };
-
-        PoolStats {
-            primary_size: primary,
-            primary_idle,
-            replica_size,
-            replica_idle,
-        }
+    /// Acquires a connection from the pool chosen by [`read_pool`](Self::read_pool),
+    /// with wait time and pool limits in the error if the pool is exhausted.
+    pub async fn acquire_read(&self) -> Result<PoolConnection<Postgres>, PoolAcquireError> {
+        let (pool, _is_replica) = self.read_pool().await;
+        acquire_with_context(pool).await
     }
 
     /// Gracefully drain and close the primary pool and, if configured, the
@@ -177,7 +189,7 @@ fn build_pool(
     PgPoolOptions::new()
         .max_connections(max_connections)
         // Fail fast instead of hanging when the pool is exhausted.
-        .acquire_timeout(Duration::from_secs(5))
+        .acquire_timeout(ACQUIRE_TIMEOUT)
         // Defaults every pooled connection to RLS admin context — see
         // crate::db::set_session_admin_context for why this is required now
         // that the app's role no longer bypasses RLS.

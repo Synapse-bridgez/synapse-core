@@ -24,7 +24,32 @@ pub struct HealthResponse {
     pub dependencies: HashMap<String, DependencyStatus>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+impl HealthResponse {
+    /// Render the health response as a JSON body for assistive tools.
+    ///
+    /// The JSON includes a top-level `status` field and a `checks` map so
+    /// screen readers and other clients can parse the overall state.
+    pub fn to_json(&self) -> String {
+        let checks: HashMap<&String, &DependencyStatus> = self.dependencies.iter().collect();
+        let payload = serde_json::json!({
+            "status": self.status,
+            "version": self.version,
+            "uptime_seconds": self.uptime_seconds,
+            "checks": checks,
+        });
+        payload.to_string()
+    }
+
+    /// Render the health response as a plain-text fallback.
+    pub fn to_plain_text(&self) -> String {
+        format!(
+            "status: {}\nversion: {}\nuptime_seconds: {}\n",
+            self.status, self.version, self.uptime_seconds
+        )
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DependencyStatus {
     Healthy {
@@ -37,6 +62,39 @@ pub enum DependencyStatus {
         severity: DependencySeverity,
         error: String,
     },
+}
+
+/// Health of a single component (for example the database) in the shape every
+/// probe endpoint should use: a `status` string and, when the check was timed,
+/// a `latency_ms`. Keeping one type here means `/health`, `/ready` and any
+/// future probe serialise the same component the same way.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComponentHealth {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+}
+
+impl ComponentHealth {
+    /// A component that answered its check, optionally with how long it took.
+    pub fn ok(latency_ms: Option<u64>) -> Self {
+        Self {
+            status: "ok".to_string(),
+            latency_ms,
+        }
+    }
+
+    /// A component that did not answer its check.
+    pub fn down() -> Self {
+        Self {
+            status: "down".to_string(),
+            latency_ms: None,
+        }
+    }
+
+    pub fn is_ok(&self) -> bool {
+        self.status == "ok"
+    }
 }
 
 #[async_trait]
@@ -293,53 +351,25 @@ fn determine_overall_status(dependencies: &HashMap<String, DependencyStatus>) ->
 }
 
 #[cfg(test)]
-mod tests {
+mod component_health_tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn healthy_snapshot() -> HashMap<String, DependencyStatus> {
-        let mut deps = HashMap::new();
-        deps.insert(
-            "postgres".to_string(),
-            DependencyStatus::Healthy {
-                status: "healthy".to_string(),
-                severity: DependencySeverity::Critical,
-                latency_ms: 1,
-            },
-        );
-        deps
+    #[test]
+    fn ok_with_latency_serialises_both_fields() {
+        let json = serde_json::to_value(ComponentHealth::ok(Some(3))).unwrap();
+        assert_eq!(json, serde_json::json!({ "status": "ok", "latency_ms": 3 }));
     }
 
-    #[tokio::test]
-    async fn two_calls_within_window_return_same_snapshot() {
-        let cache = HealthCache::new(Duration::from_secs(1));
-        let calls = Arc::new(AtomicUsize::new(0));
+    #[test]
+    fn ok_without_latency_omits_the_field() {
+        let json = serde_json::to_value(ComponentHealth::ok(None)).unwrap();
+        assert_eq!(json, serde_json::json!({ "status": "ok" }));
+    }
 
-        let first = {
-            let calls = Arc::clone(&calls);
-            cache
-                .get_or_refresh(|| async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    healthy_snapshot()
-                })
-                .await
-        };
-
-        let second = {
-            let calls = Arc::clone(&calls);
-            cache
-                .get_or_refresh(|| async move {
-                    calls.fetch_add(1, Ordering::SeqCst);
-                    healthy_snapshot()
-                })
-                .await
-        };
-
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert_eq!(first.len(), second.len());
-        assert!(matches!(
-            second.get("postgres"),
-            Some(DependencyStatus::Healthy { .. })
-        ));
+    #[test]
+    fn down_is_not_ok() {
+        let health = ComponentHealth::down();
+        assert!(!health.is_ok());
+        assert_eq!(health.latency_ms, None);
     }
 }

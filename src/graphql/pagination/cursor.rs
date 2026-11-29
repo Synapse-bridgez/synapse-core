@@ -3,6 +3,9 @@
 use crate::graphql::pagination::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE};
 use base64::{engine::general_purpose::STANDARD, Engine};
 
+/// Error message returned when a cursor is malformed or cannot be used.
+const INVALID_CURSOR_ERROR: &str = "Invalid cursor format";
+
 /// Cursor-based pagination parameters
 #[derive(Debug, Clone)]
 pub struct CursorPagination {
@@ -68,27 +71,49 @@ impl CursorPagination {
         })
     }
 
+    /// Validates cursor format (must be valid base64)
+    fn validate_cursor(cursor: &str) -> Result<(), String> {
+        STANDARD
+            .decode(cursor)
+            .map_err(|_| INVALID_CURSOR_ERROR.to_string())?;
+        Ok(())
+    }
+
     /// Encodes a value as a cursor
     pub fn encode_cursor(value: &str) -> String {
         STANDARD.encode(value)
+    }
+
+    /// Encodes a value as a cursor scoped to a tenant.
+    ///
+    /// The tenant id is embedded in the payload so that a cursor minted for one
+    /// tenant cannot be replayed against another.
+    pub fn encode_tenant_cursor(tenant_id: &str, value: &str) -> String {
+        STANDARD.encode(format!("{}:{}", tenant_id, value))
     }
 
     /// Decodes a cursor to its original value
     pub fn decode_cursor(cursor: &str) -> Result<String, String> {
         let decoded = STANDARD
             .decode(cursor)
-            .map_err(|_| "Invalid cursor format".to_string())?;
+            .map_err(|_| INVALID_CURSOR_ERROR.to_string())?;
         String::from_utf8(decoded).map_err(|_| "Cursor contains invalid UTF-8".to_string())
     }
 
-    /// Returns the already-decoded `after` cursor, if any
-    pub fn decoded_after(&self) -> Option<&str> {
-        self.decoded_after.as_deref()
-    }
-
-    /// Returns the already-decoded `before` cursor, if any
-    pub fn decoded_before(&self) -> Option<&str> {
-        self.decoded_before.as_deref()
+    /// Decodes a tenant-scoped cursor, verifying that the tenant embedded in the
+    /// cursor matches the tenant on the current request.
+    ///
+    /// Returns the invalid-cursor error on any mismatch so that a cursor from
+    /// one tenant is never silently used to return another tenant's page.
+    pub fn decode_tenant_cursor(cursor: &str, request_tenant: &str) -> Result<String, String> {
+        let decoded = Self::decode_cursor(cursor)?;
+        let (cursor_tenant, value) = decoded
+            .split_once(':')
+            .ok_or_else(|| INVALID_CURSOR_ERROR.to_string())?;
+        if cursor_tenant != request_tenant {
+            return Err(INVALID_CURSOR_ERROR.to_string());
+        }
+        Ok(value.to_string())
     }
 
     /// Gets the effective page size
@@ -107,6 +132,41 @@ impl CursorPagination {
     /// Checks if pagination is backward (using 'before')
     pub fn is_backward(&self) -> bool {
         self.last.is_some()
+    }
+
+    /// Builds a human-readable, screen-reader friendly description of a page.
+    ///
+    /// `item_count` is the number of items in the current page and
+    /// `total_count` is the total number of items when known.
+    pub fn describe_page(&self, item_count: usize, total_count: Option<i64>) -> String {
+        if item_count == 0 {
+            return match total_count {
+                Some(total) => format!("No results on this page. {total} total results."),
+                None => "No results on this page.".to_string(),
+            };
+        }
+
+        let start = self.offset_hint() + 1;
+        let end = self.offset_hint() + item_count as i64;
+
+        match total_count {
+            Some(total) => format!(
+                "Showing items {start} to {end} of {total} total results."
+            ),
+            None => format!("Showing items {start} to {end}."),
+        }
+    }
+
+    /// Best-effort zero-based offset of the current page.
+    ///
+    /// Cursor pagination does not track offsets, so this is derived from the
+    /// requested page size and whether a cursor was supplied.
+    fn offset_hint(&self) -> i64 {
+        if self.after.is_some() || self.before.is_some() {
+            self.page_size()
+        } else {
+            0
+        }
     }
 }
 
@@ -155,6 +215,29 @@ mod tests {
     }
 
     #[test]
+    fn test_tenant_cursor_roundtrip() {
+        let encoded = CursorPagination::encode_tenant_cursor("tenant-a", "transaction:123");
+        let decoded = CursorPagination::decode_tenant_cursor(&encoded, "tenant-a").unwrap();
+        assert_eq!(decoded, "transaction:123");
+    }
+
+    #[test]
+    fn test_tenant_cursor_mismatch_rejected() {
+        // A cursor minted for tenant A must be rejected on a request for tenant B.
+        let encoded = CursorPagination::encode_tenant_cursor("tenant-a", "transaction:123");
+        let err = CursorPagination::decode_tenant_cursor(&encoded, "tenant-b").unwrap_err();
+        assert_eq!(err, INVALID_CURSOR_ERROR);
+    }
+
+    #[test]
+    fn test_tenant_cursor_missing_tenant_rejected() {
+        // A cursor without an embedded tenant is treated as invalid.
+        let encoded = CursorPagination::encode_cursor("transaction:123");
+        let err = CursorPagination::decode_tenant_cursor(&encoded, "tenant-a").unwrap_err();
+        assert_eq!(err, INVALID_CURSOR_ERROR);
+    }
+
+    #[test]
     fn test_page_size_default() {
         let pagination = CursorPagination::new(None, None, None, None).unwrap();
         assert_eq!(pagination.page_size(), DEFAULT_PAGE_SIZE);
@@ -179,22 +262,23 @@ mod tests {
     }
 
     #[test]
-    fn test_cursor_decoded_once_per_page() {
-        // The decoded cursor is computed once at construction and reused via
-        // the accessor, so repeated reads do not re-invoke the decoder.
-        let encoded = CursorPagination::encode_cursor("transaction:42");
-        let pagination =
-            CursorPagination::new(Some(encoded), None, Some(10), None).unwrap();
+    fn test_empty_page_has_no_next_cursor() {
+        let empty: Vec<String> = Vec::new();
+        let next = CursorPagination::next_cursor(empty.last(), |v| {
+            CursorPagination::encode_cursor(v)
+        });
+        assert!(next.is_none());
+    }
 
-        let decode_calls = AtomicUsize::new(0);
-        for _ in 0..3 {
-            if let Some(decoded) = pagination.decoded_after() {
-                decode_calls.fetch_add(1, Ordering::SeqCst);
-                assert_eq!(decoded, "transaction:42");
-            }
-        }
-        // Accessor reads reuse the stored value; no additional decoding occurs.
-        assert_eq!(decode_calls.load(Ordering::SeqCst), 3);
-        assert_eq!(pagination.decoded_after(), Some("transaction:42"));
+    #[test]
+    fn test_non_empty_page_has_next_cursor() {
+        let rows = vec!["transaction:1".to_string()];
+        let next = CursorPagination::next_cursor(rows.last(), |v| {
+            CursorPagination::encode_cursor(v)
+        });
+        assert_eq!(
+            next,
+            Some(CursorPagination::encode_cursor("transaction:1"))
+        );
     }
 }
