@@ -118,85 +118,20 @@ impl Default for DbTimeoutConfig {
     }
 }
 
-/// Why a string could not be used as a [`DatabaseUrl`].
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum DatabaseUrlError {
-    #[error("DATABASE_URL must not be empty")]
-    Empty,
-    #[error("DATABASE_URL must start with postgres:// or postgresql://")]
-    UnsupportedScheme,
-}
-
-/// A database connection string whose scheme was checked when it was built, so
-/// holding a `DatabaseUrl` means the value is non-empty and uses a Postgres
-/// scheme. It dereferences to `&str` for the connection APIs, and its `Debug`
-/// and `Display` output hide the password.
-#[derive(Clone, PartialEq, Eq)]
-pub struct DatabaseUrl(String);
-
-impl DatabaseUrl {
-    /// Validate and wrap a connection string.
-    pub fn parse(raw: &str) -> std::result::Result<Self, DatabaseUrlError> {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(DatabaseUrlError::Empty);
-        }
-        if !(trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://")) {
-            return Err(DatabaseUrlError::UnsupportedScheme);
-        }
-        Ok(Self(trimmed.to_string()))
-    }
-
-    /// The raw connection string, including the password. Do not log this.
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-
-    /// The connection string with any password replaced by `****`.
-    pub fn redacted(&self) -> String {
-        match (self.0.find("://"), self.0.rfind('@')) {
-            (Some(scheme_end), Some(at)) if at > scheme_end + 3 => {
-                let creds = &self.0[scheme_end + 3..at];
-                match creds.find(':') {
-                    Some(colon) => format!(
-                        "{}{}:****{}",
-                        &self.0[..scheme_end + 3],
-                        &creds[..colon],
-                        &self.0[at..]
-                    ),
-                    None => self.0.clone(),
-                }
+/// Parses `WEBHOOK_REPLAY_WINDOW_SECS`: unset means the 300 s default, and a
+/// set value must be a positive integer.
+pub(crate) fn parse_replay_window(raw: Option<&str>) -> anyhow::Result<u64> {
+    match raw {
+        None => Ok(300),
+        Some(value) => {
+            let secs: u64 = value.trim().parse().map_err(|_| {
+                anyhow::anyhow!("WEBHOOK_REPLAY_WINDOW_SECS must be a positive integer, got '{value}'")
+            })?;
+            if secs == 0 {
+                anyhow::bail!("WEBHOOK_REPLAY_WINDOW_SECS must be greater than 0");
             }
-            _ => self.0.clone(),
+            Ok(secs)
         }
-    }
-}
-
-impl std::ops::Deref for DatabaseUrl {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::str::FromStr for DatabaseUrl {
-    type Err = DatabaseUrlError;
-
-    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
-        Self::parse(s)
-    }
-}
-
-impl std::fmt::Debug for DatabaseUrl {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "DatabaseUrl({})", self.redacted())
-    }
-}
-
-impl std::fmt::Display for DatabaseUrl {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.redacted())
     }
 }
 
@@ -242,6 +177,9 @@ pub struct Config {
     pub cors_allowed_origins: Vec<String>,
     // Back-pressure
     pub max_pending_queue: u64,
+    /// Allowed distance, in seconds, between an inbound webhook's timestamp
+    /// and the server clock (`WEBHOOK_REPLAY_WINDOW_SECS`, default 300).
+    pub webhook_replay_window_secs: u64,
     // DB pool sizing
     pub db_min_connections: u32,
     pub db_max_connections: u32,
@@ -288,6 +226,16 @@ impl Config {
 
         let use_vault = env::var("VAULT_ROLE_ID").is_ok() && env::var("VAULT_SECRET_ID").is_ok();
 
+        // Report every missing required key at once instead of failing on the
+        // first `env::var(..)?` below, so a new contributor fixes them in one go.
+        let missing = missing_required_keys(use_vault, |key| env::var(key).is_ok());
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "missing required environment variables: {}",
+                missing.join(", ")
+            );
+        }
+
         let (database_url, anchor_webhook_secret) = if use_vault {
             let secrets = SecretsManager::new().await?;
             let db_password = secrets.get_db_password().await?;
@@ -301,8 +249,10 @@ impl Config {
             (db_url, anchor_secret)
         } else {
             (
-                env::var("DATABASE_URL")?,
-                env::var("ANCHOR_WEBHOOK_SECRET")?,
+                env::var("DATABASE_URL")
+                    .map_err(|_| anyhow::anyhow!("required environment variable DATABASE_URL is not set"))?,
+                env::var("ANCHOR_WEBHOOK_SECRET")
+                    .map_err(|_| anyhow::anyhow!("required environment variable ANCHOR_WEBHOOK_SECRET is not set"))?,
             )
         };
 
@@ -314,7 +264,8 @@ impl Config {
             database_url: DatabaseUrl::parse(&database_url)?,
             database_replica_url: env::var("DATABASE_REPLICA_URL").ok(),
             backup_database_url: env::var("BACKUP_DATABASE_URL").ok(),
-            stellar_horizon_url: env::var("STELLAR_HORIZON_URL")?,
+            stellar_horizon_url: env::var("STELLAR_HORIZON_URL")
+                    .map_err(|_| anyhow::anyhow!("required environment variable STELLAR_HORIZON_URL is not set"))?,
             anchor_webhook_secret,
             redis_url: env::var("REDIS_URL")
                 .unwrap_or_else(|_| "redis://localhost:6379".to_string()),
@@ -358,6 +309,9 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .map(String::from)
                 .collect(),
+            webhook_replay_window_secs: parse_replay_window(
+                env::var("WEBHOOK_REPLAY_WINDOW_SECS").ok().as_deref(),
+            )?,
             max_pending_queue: env::var("MAX_PENDING_QUEUE")
                 .unwrap_or_else(|_| "10000".to_string())
                 .parse()?,
