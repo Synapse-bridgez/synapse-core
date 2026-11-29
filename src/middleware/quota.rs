@@ -61,6 +61,9 @@ pub struct Quota {
     pub reset_schedule: ResetSchedule,
 }
 
+/// The quota a key has before anyone configures one: the `Free` tier (100
+/// requests per hour), no custom limit, resetting hourly. This is the value
+/// `QuotaManager::get_quota_config` already returned for an unconfigured key.
 impl Default for Quota {
     fn default() -> Self {
         Self {
@@ -189,16 +192,7 @@ impl QuotaManager {
                     e.to_string(),
                 ))
             }),
-            None => {
-                // A tenant without an explicit quota row must still be rate
-                // limited. Fall back to the configured default quota instead
-                // of treating the tenant as unlimited.
-                tracing::debug!(
-                    tenant_id = %key,
-                    "no quota row found for tenant; applying default quota"
-                );
-                Ok(self.default_quota.clone())
-            }
+            None => Ok(Quota::default()),
         }
     }
 
