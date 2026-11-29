@@ -63,6 +63,17 @@ enum CircuitDecision {
     HalfOpenProbe,
 }
 
+/// Errors returned by [`WebhookDispatcher`] operations.
+#[derive(Debug, thiserror::Error)]
+pub enum WebhookDispatcherError {
+    /// No webhook delivery exists for the requested delivery ID.
+    #[error("Webhook delivery {0} not found")]
+    DeliveryNotFound(Uuid),
+    /// Any other dispatcher failure.
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
+
 // ── Domain types ─────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -180,6 +191,23 @@ impl WebhookDispatcher {
         }
 
         Ok(())
+    }
+
+    /// Fetch a single delivery by ID, returning a distinct not-found error
+    /// when no such delivery exists.
+    pub async fn get_delivery(
+        &self,
+        delivery_id: Uuid,
+    ) -> Result<WebhookDelivery, WebhookDispatcherError> {
+        let delivery = sqlx::query_as::<_, WebhookDelivery>(
+            "SELECT * FROM webhook_deliveries WHERE id = $1",
+        )
+        .bind(delivery_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| WebhookDispatcherError::Other(e.into()))?;
+
+        delivery.ok_or(WebhookDispatcherError::DeliveryNotFound(delivery_id))
     }
 
     /// Process all pending deliveries concurrently using `buffer_unordered`.
@@ -657,11 +685,17 @@ impl WebhookDispatcher {
         response_status: Option<i32>,
         response_body: Option<String>,
     ) -> anyhow::Result<()> {
+        // Every failed delivery (transport error, timeout, or non-2xx response)
+        // ends up here, so these two log lines are the failure logs. Both carry
+        // `delivery_id` so a failure can be matched to its `webhook_deliveries`
+        // row and replayed by id, plus the HTTP status when there was one
+        // (`None` means the request never got a response).
         let (new_status, next_attempt_at) = if attempt_count >= MAX_ATTEMPTS {
             tracing::warn!(
                 delivery_id = %delivery.id,
                 endpoint_id = %delivery.endpoint_id,
                 attempt_count = attempt_count,
+                response_status = ?response_status,
                 "Webhook delivery exhausted, routing to DLQ"
             );
             ("failed", None)
@@ -671,7 +705,9 @@ impl WebhookDispatcher {
             let next = now + chrono::Duration::seconds(delay);
             tracing::warn!(
                 delivery_id = %delivery.id,
+                endpoint_id = %delivery.endpoint_id,
                 attempt = attempt_count,
+                response_status = ?response_status,
                 next_retry_in_secs = delay,
                 "Webhook delivery failed, scheduling retry"
             );
