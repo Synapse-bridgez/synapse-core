@@ -118,11 +118,28 @@ impl Default for DbTimeoutConfig {
     }
 }
 
+/// Parses `WEBHOOK_REPLAY_WINDOW_SECS`: unset means the 300 s default, and a
+/// set value must be a positive integer.
+pub(crate) fn parse_replay_window(raw: Option<&str>) -> anyhow::Result<u64> {
+    match raw {
+        None => Ok(300),
+        Some(value) => {
+            let secs: u64 = value.trim().parse().map_err(|_| {
+                anyhow::anyhow!("WEBHOOK_REPLAY_WINDOW_SECS must be a positive integer, got '{value}'")
+            })?;
+            if secs == 0 {
+                anyhow::bail!("WEBHOOK_REPLAY_WINDOW_SECS must be greater than 0");
+            }
+            Ok(secs)
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub app_env: AppEnv,
     pub server_port: u16,
-    pub database_url: String,
+    pub database_url: DatabaseUrl,
     pub database_replica_url: Option<String>,
     /// Connection string for `pg_dump`/`pg_restore` (BackupService). Postgres
     /// refuses to `pg_dump` a table with `FORCE ROW LEVEL SECURITY` (both
@@ -160,6 +177,9 @@ pub struct Config {
     pub cors_allowed_origins: Vec<String>,
     // Back-pressure
     pub max_pending_queue: u64,
+    /// Allowed distance, in seconds, between an inbound webhook's timestamp
+    /// and the server clock (`WEBHOOK_REPLAY_WINDOW_SECS`, default 300).
+    pub webhook_replay_window_secs: u64,
     // DB pool sizing
     pub db_min_connections: u32,
     pub db_max_connections: u32,
@@ -210,6 +230,16 @@ impl Config {
 
         let use_vault = env::var("VAULT_ROLE_ID").is_ok() && env::var("VAULT_SECRET_ID").is_ok();
 
+        // Report every missing required key at once instead of failing on the
+        // first `env::var(..)?` below, so a new contributor fixes them in one go.
+        let missing = missing_required_keys(use_vault, |key| env::var(key).is_ok());
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "missing required environment variables: {}",
+                missing.join(", ")
+            );
+        }
+
         let (database_url, anchor_webhook_secret) = if use_vault {
             let secrets = SecretsManager::new().await?;
             let db_password = secrets.get_db_password().await?;
@@ -220,4 +250,237 @@ impl Config {
                 .map(|template| template.replace("{password}", &db_password))
                 .unwrap_or_else(|| env::var("DATABASE_URL").unwrap_or_defa
 
-/* … truncated 5846 chars — edit only what you need near the top … */
+            (db_url, anchor_secret)
+        } else {
+            (
+                env::var("DATABASE_URL")
+                    .map_err(|_| anyhow::anyhow!("required environment variable DATABASE_URL is not set"))?,
+                env::var("ANCHOR_WEBHOOK_SECRET")
+                    .map_err(|_| anyhow::anyhow!("required environment variable ANCHOR_WEBHOOK_SECRET is not set"))?,
+            )
+        };
+
+        Ok(Config {
+            app_env,
+            server_port: env::var("SERVER_PORT")
+                .unwrap_or_else(|_| "3000".to_string())
+                .parse()?,
+            database_url: DatabaseUrl::parse(&database_url)?,
+            database_replica_url: env::var("DATABASE_REPLICA_URL").ok(),
+            backup_database_url: env::var("BACKUP_DATABASE_URL").ok(),
+            stellar_horizon_url: env::var("STELLAR_HORIZON_URL")
+                    .map_err(|_| anyhow::anyhow!("required environment variable STELLAR_HORIZON_URL is not set"))?,
+            anchor_webhook_secret,
+            redis_url: env::var("REDIS_URL")
+                .unwrap_or_else(|_| "redis://localhost:6379".to_string()),
+            default_rate_limit: env::var("DEFAULT_RATE_LIMIT")
+                .unwrap_or_else(|_| "100".to_string())
+                .parse()?,
+            whitelist_rate_limit: env::var("WHITELIST_RATE_LIMIT")
+                .unwrap_or_else(|_| "1000".to_string())
+                .parse()?,
+            whitelisted_ips: env::var("WHITELISTED_IPS").unwrap_or_default(),
+            log_format,
+            allowed_ips,
+            // Default of 1 assumes a single trusted proxy/load balancer in front of
+            // the app (the common case for this deployment shape). A deployment with
+            // a different topology (e.g. no proxy, or a proxy chain) must set this
+            // explicitly rather than relying on the default.
+            trusted_proxy_depth: env::var("TRUSTED_PROXY_DEPTH")
+                .unwrap_or_else(|_| "1".to_string())
+                .parse()?,
+            backup_dir: env::var("BACKUP_DIR").unwrap_or_else(|_| "./backups".to_string()),
+            backup_encryption_key: env::var("BACKUP_ENCRYPTION_KEY").ok(),
+            db_timeouts: DbTimeoutConfig {
+                read_query_secs: env::var("DB_TIMEOUT_READ_SECS")
+                    .unwrap_or_else(|_| "5".to_string())
+                    .parse()
+                    .unwrap_or(5),
+                write_query_secs: env::var("DB_TIMEOUT_WRITE_SECS")
+                    .unwrap_or_else(|_| "10".to_string())
+                    .parse()
+                    .unwrap_or(10),
+                admin_query_secs: env::var("DB_TIMEOUT_ADMIN_SECS")
+                    .unwrap_or_else(|_| "60".to_string())
+                    .parse()
+                    .unwrap_or(60),
+            },
+            otlp_endpoint: env::var("OTLP_ENDPOINT").ok(),
+            cors_allowed_origins: env::var("CORS_ALLOWED_ORIGINS")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect(),
+            webhook_replay_window_secs: parse_replay_window(
+                env::var("WEBHOOK_REPLAY_WINDOW_SECS").ok().as_deref(),
+            )?,
+            max_pending_queue: env::var("MAX_PENDING_QUEUE")
+                .unwrap_or_else(|_| "10000".to_string())
+                .parse()?,
+            db_min_connections: env::var("DB_MIN_CONNECTIONS")
+                .unwrap_or_else(|_| "5".to_string())
+                .parse()?,
+            db_max_connections: env::var("DB_MAX_CONNECTIONS")
+                .unwrap_or_else(|_| "50".to_string())
+                .parse()?,
+            db_statement_timeout_ms: env::var("DB_STATEMENT_TIMEOUT_MS")
+                .unwrap_or_else(|_| "30000".to_string())
+                .parse()?,
+            db_idle_timeout_secs: env::var("DB_IDLE_TIMEOUT_SECS")
+                .unwrap_or_else(|_| "600".to_string())
+                .parse()?,
+            db_long_running_statement_timeout_ms: env::var("DB_LONG_RUNNING_STATEMENT_TIMEOUT_MS")
+                .unwrap_or_else(|_| "300000".to_string())
+                .parse()?,
+            processor_workers: env::var("PROCESSOR_WORKERS")
+                .unwrap_or_else(|_| "4".to_string())
+                .parse()?,
+            processor_batch_size: env::var("PROCESSOR_BATCH_SIZE")
+                .unwrap_or_else(|_| "50".to_string())
+                .parse()?,
+            processor_poll_interval_ms: env::var("PROCESSOR_POLL_INTERVAL_MS")
+                .unwrap_or_else(|_| "1000".to_string())
+                .parse()?,
+            processor_min_batch: env::var("PROCESSOR_MIN_BATCH")
+                .unwrap_or_else(|_| "10".to_string())
+                .parse()?,
+            processor_max_batch: env::var("PROCESSOR_MAX_BATCH")
+                .unwrap_or_else(|_| "500".to_string())
+                .parse()?,
+            processor_scaling_factor: env::var("PROCESSOR_SCALING_FACTOR")
+                .unwrap_or_else(|_| "0.5".to_string())
+                .parse()?,
+            slow_query_threshold_ms: env::var("SLOW_QUERY_THRESHOLD_MS")
+                .unwrap_or_else(|_| "500".to_string())
+                .parse()?,
+            settlement_max_batch_size: env::var("SETTLEMENT_MAX_BATCH_SIZE")
+                .unwrap_or_else(|_| "10000".to_string())
+                .parse()?,
+            settlement_min_tx_count: env::var("SETTLEMENT_MIN_TX_COUNT")
+                .unwrap_or_else(|_| "1".to_string())
+                .parse()?,
+        })
+    }
+}
+
+/// Env var names whose values must never appear in error messages.
+const SECRET_KEYS: &[&str] = &[
+    "DATABASE_URL",
+    "DATABASE_URL_TEMPLATE",
+    "DATABASE_REPLICA_URL",
+    "BACKUP_DATABASE_URL",
+    "ANCHOR_WEBHOOK_SECRET",
+    "BACKUP_ENCRYPTION_KEY",
+    "REDIS_URL",
+    "VAULT_ROLE_ID",
+    "VAULT_SECRET_ID",
+];
+
+/// Redact a rejected config value so it can be safely included in an error.
+fn redact_value(key: &str, value: &str) -> String {
+    if SECRET_KEYS.contains(&key) {
+        "<redacted>".to_string()
+    } else {
+        format!("{value:?}")
+    }
+}
+
+/// Parse an env var, enriching any failure with the offending key name and
+/// (redacted) rejected value so startup errors say which config is wrong.
+fn parse_env<T>(key: &str, default: &str) -> anyhow::Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let raw = env::var(key).unwrap_or_else(|_| default.to_string());
+    raw.trim().parse::<T>().map_err(|e| {
+        anyhow::anyhow!(
+            "invalid config {key}={}: {e}",
+            redact_value(key, raw.trim())
+        )
+    })
+}
+
+fn parse_allowed_ips(raw: &str) -> anyhow::Result<AllowedIps> {
+    let value = raw.trim();
+    if value == "*" {
+        return Ok(AllowedIps::Any);
+    }
+
+    let cidrs = value
+        .split(',')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(str::parse::<IpNet>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "invalid config ALLOWED_IPS={}: {e}",
+                redact_value("ALLOWED_IPS", value)
+            )
+        })?;
+
+    if cidrs.is_empty() {
+        anyhow::bail!(
+            "invalid config ALLOWED_IPS={}: must be '*' or a comma-separated list of CIDRs",
+            redact_value("ALLOWED_IPS", value)
+        );
+    }
+
+    Ok(AllowedIps::Cidrs(cidrs))
+}
+
+fn parse_log_format(raw: &str) -> anyhow::Result<LogFormat> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "text" => Ok(LogFormat::Text),
+        "json" => Ok(LogFormat::Json),
+        _ => anyhow::bail!(
+            "invalid config LOG_FORMAT={}: must be 'text' or 'json'",
+            redact_value("LOG_FORMAT", raw.trim())
+        ),
+    }
+}
+
+#[cfg(test)]
+mod database_url_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_postgres_schemes() {
+        assert!(DatabaseUrl::parse("postgres://u:p@localhost:5432/db").is_ok());
+        assert!(DatabaseUrl::parse("postgresql://localhost/db").is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_and_other_schemes() {
+        assert_eq!(DatabaseUrl::parse("").unwrap_err(), DatabaseUrlError::Empty);
+        assert_eq!(DatabaseUrl::parse("   ").unwrap_err(), DatabaseUrlError::Empty);
+        assert_eq!(
+            DatabaseUrl::parse("mysql://localhost/db").unwrap_err(),
+            DatabaseUrlError::UnsupportedScheme
+        );
+    }
+
+    #[test]
+    fn debug_and_display_hide_the_password() {
+        let url = DatabaseUrl::parse("postgres://synapse:hunter2@localhost:5432/db").unwrap();
+        assert!(!format!("{url:?}").contains("hunter2"));
+        assert!(!format!("{url}").contains("hunter2"));
+        assert_eq!(url.redacted(), "postgres://synapse:****@localhost:5432/db");
+        assert_eq!(url.as_str(), "postgres://synapse:hunter2@localhost:5432/db");
+    }
+
+    #[test]
+    fn urls_without_a_password_are_left_alone() {
+        let url = DatabaseUrl::parse("postgres://localhost:5432/db").unwrap();
+        assert_eq!(url.redacted(), "postgres://localhost:5432/db");
+    }
+
+    #[test]
+    fn derefs_to_str() {
+        let url = DatabaseUrl::parse("postgres://localhost/db").unwrap();
+        assert!(url.starts_with("postgres://"));
+    }
+}

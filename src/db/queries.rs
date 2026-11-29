@@ -469,9 +469,13 @@ pub async fn insert_transaction(
     with_timeout(
         QueryTier::Write,
         "INSERT INTO transactions ... RETURNING *",
-        crate::utils::retry::retry_with_backoff("insert_transaction", 3, 100, || async {
-            insert_transaction_once(pool, tx, cache).await
-        }),
+        crate::utils::retry::retry_with_backoff(
+            "insert_transaction",
+            3,
+            100,
+            crate::utils::retry::is_transient_db_error,
+            || async { insert_transaction_once(pool, tx, cache).await },
+        ),
     )
     .await
 }
@@ -599,6 +603,18 @@ pub async fn get_transaction(pool: &PgPool, id: Uuid) -> Result<Transaction> {
         sqlx::query_as::<_, Transaction>("SELECT * FROM transactions WHERE id = $1")
             .bind(id)
             .fetch_one(pool),
+    )
+    .await
+}
+
+/// Fetch multiple transactions by their IDs in a single query (issue #1716).
+pub async fn get_transactions_by_ids(pool: &PgPool, ids: &[Uuid]) -> Result<Vec<Transaction>> {
+    with_timeout(
+        QueryTier::Read,
+        "SELECT * FROM transactions WHERE id = ANY($1)",
+        sqlx::query_as::<_, Transaction>("SELECT * FROM transactions WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(pool),
     )
     .await
 }

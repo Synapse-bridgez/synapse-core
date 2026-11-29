@@ -119,6 +119,13 @@ pub mod codes {
 
     // Redis errors
     pub const REDIS_001: (&str, u16, &str) = ("ERR_REDIS_001", 500, "Redis operation failed");
+
+    // Circuit breaker
+    pub const CIRCUIT_BREAKER_001: (&str, u16, &str) = (
+        "ERR_CIRCUIT_BREAKER_001",
+        503,
+        "Circuit breaker is open",
+    );
 }
 
 /// Get all error codes as a vector for catalog generation
@@ -240,6 +247,21 @@ pub enum AppError {
     #[error("Database error: {0}")]
     DatabaseError(String),
 
+    /// Connection acquisition from the pool timed out. Carries a snapshot of
+    /// the pool statistics at the moment of failure so operators can tell
+    /// exhaustion apart from a slow database.
+    #[error(
+        "Database pool acquisition timed out after {timeout_ms}ms \
+         (size: {size}, idle: {idle}, in_use: {in_use}, waiters: {waiters})"
+    )]
+    PoolAcquisitionTimeout {
+        timeout_ms: u64,
+        size: u32,
+        idle: u32,
+        in_use: u32,
+        waiters: u32,
+    },
+
     #[error("Validation error: {0}")]
     Validation(String),
 
@@ -304,6 +326,11 @@ pub enum AppError {
     #[error("Redis error: {0}")]
     Redis(#[from] redis::RedisError),
 
+    /// The circuit breaker is open. Carries the error that tripped it (if
+    /// known) so the original cause is not swallowed.
+    #[error("Circuit breaker is open: {0}")]
+    CircuitBreakerOpen(String),
+
     #[error("Internal error: {0}")]
     Anyhow(#[from] anyhow::Error),
 }
@@ -313,6 +340,7 @@ impl AppError {
     fn status_code(&self) -> StatusCode {
         match self {
             AppError::Database(_) | AppError::DatabaseError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::PoolAcquisitionTimeout { .. } => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Validation(_) => StatusCode::BAD_REQUEST,
             AppError::NotFound(_) => StatusCode::NOT_FOUND,
             AppError::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
@@ -334,6 +362,7 @@ impl AppError {
             AppError::AuthenticationFailed(_) => StatusCode::UNAUTHORIZED,
             AppError::InsufficientPermissions(_) => StatusCode::FORBIDDEN,
             AppError::Redis(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::CircuitBreakerOpen(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Anyhow(_) => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -344,6 +373,7 @@ impl AppError {
         match self {
             AppError::Database(_) => codes::DATABASE_001.0,
             AppError::DatabaseError(_) => codes::DATABASE_002.0,
+            AppError::PoolAcquisitionTimeout { .. } => codes::DATABASE_001.0,
             AppError::Validation(_) => codes::VALIDATION_001.0,
             AppError::NotFound(_) => codes::NOT_FOUND_001.0,
             AppError::Internal(_) => codes::INTERNAL_001.0,
@@ -365,6 +395,7 @@ impl AppError {
             AppError::AuthenticationFailed(_) => codes::AUTH_001.0,
             AppError::InsufficientPermissions(_) => codes::AUTH_002.0,
             AppError::Redis(_) => codes::REDIS_001.0,
+            AppError::CircuitBreakerOpen(_) => codes::CIRCUIT_BREAKER_001.0,
             AppError::Anyhow(_) => codes::INTERNAL_001.0,
         }
     }
@@ -414,6 +445,10 @@ impl IntoResponse for AppError {
             }
             AppError::DatabaseError(raw) => {
                 tracing::error!(cause = %raw, "AppError::DatabaseError: redacting raw cause from client response");
+                Some("A database error occurred".to_string())
+            }
+            AppError::PoolAcquisitionTimeout { .. } => {
+                tracing::error!(error = %self, "AppError::PoolAcquisitionTimeout: pool exhausted");
                 Some("A database error occurred".to_string())
             }
             AppError::Redis(e) => {
@@ -622,6 +657,52 @@ mod tests {
             AppError::InsufficientPermissions("test".to_string()).code(),
             codes::AUTH_002.0
         );
+    }
+
+    /// #1726: `AppError::code()` is the single source of truth for a variant's
+    /// stable code, so every code it returns must be listed in the registry
+    /// behind the error catalog (`get_all_error_codes`), and its status must
+    /// agree with the registered HTTP status.
+    #[test]
+    fn every_variant_code_is_registered_in_the_catalog() {
+        let registry = get_all_error_codes();
+        let variants = vec![
+            AppError::Database(sqlx::Error::RowNotFound),
+            AppError::DatabaseError("x".to_string()),
+            AppError::Validation("x".to_string()),
+            AppError::NotFound("x".to_string()),
+            AppError::Internal("x".to_string()),
+            AppError::BadRequest("x".to_string()),
+            AppError::Unauthorized("x".to_string()),
+            AppError::TenantNotFound,
+            AppError::InvalidApiKey,
+            AppError::InvalidTransactionAmount("x".to_string()),
+            AppError::AmountBelowMinimum("x".to_string()),
+            AppError::InvalidStellarAddress("x".to_string()),
+            AppError::TransactionAlreadyProcessed("x".to_string()),
+            AppError::InvalidStatusTransition("x".to_string()),
+            AppError::StaleTransition,
+            AppError::InvalidWebhookSignature,
+            AppError::MalformedWebhookPayload("x".to_string()),
+            AppError::InvalidSettlementAmount("x".to_string()),
+            AppError::SettlementAlreadyExists("x".to_string()),
+            AppError::RateLimitExceeded,
+            AppError::AuthenticationFailed("x".to_string()),
+            AppError::InsufficientPermissions("x".to_string()),
+            AppError::Anyhow(anyhow::anyhow!("x")),
+        ];
+        for variant in variants {
+            let code = variant.code();
+            let entry = registry
+                .iter()
+                .find(|e| e.code == code)
+                .unwrap_or_else(|| panic!("{code} is not in get_all_error_codes()"));
+            assert_eq!(
+                entry.http_status,
+                variant.status_code().as_u16(),
+                "{code}: registered status differs from status_code()"
+            );
+        }
     }
 
     /// Part E regression test: no `Database`-variant response body may
