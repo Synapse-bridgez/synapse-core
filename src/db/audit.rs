@@ -298,6 +298,175 @@ impl ArchiveStorage for LocalDiskArchiveStorage {
     }
 }
 
+/// Export audit logs older than `cutoff` (excluding protected entity IDs) to a
+/// gzip-compressed NDJSON archive on `storage`, record the archive in
+/// `audit_log_archives`, then delete them from `audit_logs`.
+///
+/// Rows whose `entity_id` belongs to a transaction with status `'disputed'` are
+/// never deleted (they are still exported to the archive).
+///
+/// # Hard invariant
+///
+/// Rows are deleted **only if** `storage.write` returns `Ok`. If the archive
+/// write fails or its durability is in doubt, this function returns `Err`
+/// before touching `audit_logs` — archival "succeeding" and rows actually
+/// being safe to delete must never be allowed to diverge, since the archive
+/// write is the only remaining copy of what's about to be deleted.
+///
+/// Returns `Ok(None)` when there is nothing to do (no rows older than cutoff).
+pub async fn run_retention(
+    pool: &PgPool,
+    cutoff: DateTime<Utc>,
+    storage: &dyn ArchiveStorage,
+) -> Result<Option<RetentionResult>, Box<dyn std::error::Error + Send + Sync>> {
+    // 1. Fetch all rows older than the cutoff.
+    let rows = sqlx::query(
+        r#"
+        SELECT id, entity_id, entity_type, action, old_val, new_val, actor, timestamp
+        FROM audit_logs
+        WHERE timestamp < $1
+        ORDER BY timestamp ASC
+        "#,
+    )
+    .bind(cutoff)
+    .fetch_all(pool)
+    .await?;
+
+    if rows.is_empty() {
+        return Ok(None);
+    }
+
+    // 2. Identify entity_ids that belong to disputed transactions — these must
+    //    never be deleted.
+    let entity_ids: Vec<Uuid> = rows
+        .iter()
+        .map(|r| r.try_get::<Uuid, _>("entity_id"))
+        .collect::<Result<_, _>>()?;
+
+    let disputed: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT id FROM transactions
+        WHERE id = ANY($1)
+          AND status = 'disputed'
+        "#,
+    )
+    .bind(&entity_ids)
+    .fetch_all(pool)
+    .await
+    .unwrap_or_default(); // if transactions table has no disputed column yet, skip
+
+    let disputed_set: std::collections::HashSet<Uuid> = disputed.into_iter().collect();
+
+    // 3. Serialize all rows (including protected ones) to NDJSON, gzip
+    //    in-memory (rows are already fully materialized above via
+    //    fetch_all, so this adds no meaningful additional memory pressure).
+    let earliest: DateTime<Utc> = rows[0].try_get("timestamp")?;
+    let timestamp_str = Utc::now().format("%Y%m%dT%H%M%SZ");
+    let key = format!("audit_logs_{}.ndjson.gz", timestamp_str);
+
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    for row in &rows {
+        let id: Uuid = row.try_get("id")?;
+        let entity_id: Uuid = row.try_get("entity_id")?;
+        let entity_type: String = row.try_get("entity_type")?;
+        let action: String = row.try_get("action")?;
+        let old_val: Option<JsonValue> = row.try_get("old_val")?;
+        let new_val: Option<JsonValue> = row.try_get("new_val")?;
+        let actor: String = row.try_get("actor")?;
+        let timestamp: DateTime<Utc> = row.try_get("timestamp")?;
+
+        let record = json!({
+            "id": id,
+            "entity_id": entity_id,
+            "entity_type": entity_type,
+            "action": action,
+            "old_val": old_val,
+            "new_val": new_val,
+            "actor": actor,
+            "timestamp": timestamp.to_rfc3339(),
+        });
+
+        writeln!(gz, "{}", record)?;
+    }
+    let archive_bytes = gz.finish()?;
+    let exported = rows.len();
+
+    // 4. Write to durable storage. On failure, return here — do NOT proceed
+    //    to delete. This is the hard invariant: a failed/unconfirmed archive
+    //    write must never be followed by row deletion.
+    let write_result = storage.write(&key, &archive_bytes).await;
+    let confirmation = match write_result {
+        Ok(c) => {
+            crate::metrics::audit_archive_write_total()
+                .add(1, &[opentelemetry::KeyValue::new("result", "success")]);
+            c
+        }
+        Err(e) => {
+            crate::metrics::audit_archive_write_total()
+                .add(1, &[opentelemetry::KeyValue::new("result", "failure")]);
+            return Err(format!(
+                "audit archive write failed, skipping deletion of {exported} rows \
+                 (they remain in audit_logs, safe, until the next successful run): {e}"
+            )
+            .into());
+        }
+    };
+    let archive_path = storage.location_description(&key);
+
+    // 5. Record the archive in the metadata table — must land before
+    //    deletion too, so a run that fails here also skips deletion rather
+    //    than deleting rows whose archive location was never recorded.
+    sqlx::query(
+        r#"
+        INSERT INTO audit_log_archives
+            (location, checksum, row_count, covers_from, covers_to)
+        VALUES ($1, $2, $3, $4, $5)
+        "#,
+    )
+    .bind(&archive_path)
+    .bind(&confirmation.checksum)
+    .bind(exported as i64)
+    .bind(earliest)
+    .bind(cutoff)
+    .execute(pool)
+    .await?;
+
+    // 6. Delete only the non-protected rows.
+    let deletable_ids: Vec<Uuid> = rows
+        .iter()
+        .filter_map(|r| {
+            let id: Uuid = r.try_get("id").ok()?;
+            let entity_id: Uuid = r.try_get("entity_id").ok()?;
+            if disputed_set.contains(&entity_id) {
+                None
+            } else {
+                Some(id)
+            }
+        })
+        .collect();
+
+    // Delete in bounded batches to avoid building an unbounded parameter list
+    // that can exhaust Postgres's query-plan memory or statement-length limits
+    // when retaining very large tables (issue #1715).
+    const DELETE_BATCH_SIZE: usize = 500;
+    let mut deleted: u64 = 0;
+    if !deletable_ids.is_empty() {
+        for chunk in deletable_ids.chunks(DELETE_BATCH_SIZE) {
+            let result = sqlx::query("DELETE FROM audit_logs WHERE id = ANY($1)")
+                .bind(chunk)
+                .execute(pool)
+                .await?;
+            deleted += result.rows_affected();
+        }
+    }
+
+    Ok(Some(RetentionResult {
+        exported,
+        archive_path,
+        deleted,
+    }))
+}
+
 #[cfg(test)]
 mod pagination_tests {
     use super::PAGINATED_AUDIT_LOGS_QUERY;

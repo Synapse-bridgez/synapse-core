@@ -1,9 +1,29 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Counter for slow queries
 pub static SLOW_QUERY_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Log a database query with timing information
+/// Compute a short stable hash of the SQL statement text.
+/// Returns the first 16 hex characters of a 64-bit hash, which is enough to
+/// group occurrences without exposing parameter values or bloating log storage.
+fn sql_hash(sql: &str) -> String {
+    let mut hasher = DefaultHasher::new();
+    sql.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Log a database query with timing information.
+///
+/// For slow queries the full SQL text is **never** written to the warn log;
+/// only a short hash of the statement is recorded so that:
+///  - occurrences of the same query pattern can be correlated, and
+///  - parameter values and PII are not leaked into log storage.
+///
+/// The full SQL text is still written at `debug` level (enabled only when
+/// `debug_assertions` is active, i.e. local dev builds) so debugging remains
+/// convenient without changing production behaviour.
 ///
 /// # Arguments
 /// * `query_name` - Human-readable name for the query (e.g., "fetch_transaction")
@@ -26,8 +46,8 @@ pub fn log_query_timing(
 ) {
     let is_slow = duration_ms >= slow_query_threshold_ms;
 
-    // Development: log every query in debug builds.
-    // Production: only record slow query events.
+    // Development: log every query with the full SQL text in debug builds so
+    // local debugging still works without changing production behaviour.
     if cfg!(debug_assertions) {
         tracing::debug!(
             query_name = query_name,
@@ -38,12 +58,17 @@ pub fn log_query_timing(
             "query timing"
         );
     } else if is_slow {
+        // Production slow-query log: record the hash, not the full statement.
+        // The hash is stable across runs for the same query text, so it can be
+        // used to correlate occurrences and join against an out-of-band query
+        // catalogue if needed.
+        let hash = sql_hash(query_sql);
         tracing::warn!(
             query_name = query_name,
             duration_ms = duration_ms,
             threshold_ms = slow_query_threshold_ms,
             rows_affected = rows_affected,
-            sql = query_sql,
+            sql_hash = %hash,
             "slow query detected"
         );
     }
@@ -64,6 +89,74 @@ pub fn get_slow_query_count() -> u64 {
 #[cfg(test)]
 pub fn reset_slow_query_count() {
     SLOW_QUERY_COUNT.store(0, Ordering::Relaxed);
+}
+
+/// Timing handle for a database query.
+///
+/// The clock is only started once [`QueryTimer::start`] is called, which lets
+/// callers perform cache lookups first and short-circuit on a cache hit without
+/// ever starting the timer. Only actual database execution time is therefore
+/// counted toward the slow-query threshold.
+#[derive(Debug, Clone, Copy)]
+pub struct QueryTimer {
+    started_at: Option<std::time::Instant>,
+}
+
+impl QueryTimer {
+    /// Creates a timer that has not started yet.
+    pub const fn new() -> Self {
+        Self { started_at: None }
+    }
+
+    /// Starts the timer. Call this immediately before executing the query.
+    pub fn start(&mut self) {
+        self.started_at = Some(std::time::Instant::now());
+    }
+
+    /// Returns `true` once the timer has been started.
+    pub fn is_started(&self) -> bool {
+        self.started_at.is_some()
+    }
+
+    /// Elapsed milliseconds since [`QueryTimer::start`], or `None` if the timer
+    /// was never started (e.g. the query was served from cache).
+    pub fn elapsed_ms(&self) -> Option<u64> {
+        self.started_at
+            .map(|start| start.elapsed().as_millis() as u64)
+    }
+
+    /// Records the timing if the timer was started.
+    ///
+    /// Returns `true` when a slow-query entry was recorded. A timer that was
+    /// never started (cache hit) never records anything, regardless of wall
+    /// time.
+    pub fn finish(
+        &self,
+        query_name: &str,
+        query_sql: &str,
+        rows_affected: usize,
+        slow_query_threshold_ms: u64,
+    ) -> bool {
+        match self.elapsed_ms() {
+            Some(duration_ms) => {
+                log_query_timing(
+                    query_name,
+                    query_sql,
+                    duration_ms,
+                    rows_affected,
+                    slow_query_threshold_ms,
+                );
+                duration_ms >= slow_query_threshold_ms
+            }
+            None => false,
+        }
+    }
+}
+
+impl Default for QueryTimer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Utility macro for measuring query execution time
@@ -89,6 +182,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_sql_hash_is_deterministic() {
+        let sql = "SELECT * FROM transactions WHERE id = $1";
+        assert_eq!(sql_hash(sql), sql_hash(sql));
+    }
+
+    #[test]
+    fn test_sql_hash_differs_for_different_queries() {
+        let a = sql_hash("SELECT 1");
+        let b = sql_hash("SELECT 2");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn test_sql_hash_is_16_hex_chars() {
+        let h = sql_hash("SELECT * FROM tenants WHERE id = $1");
+        assert_eq!(h.len(), 16);
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[test]
     fn test_slow_query_logging_disabled_in_test() {
         reset_slow_query_count();
         log_query_timing("test_query", "SELECT 1", 1000, 1, 500);
@@ -101,5 +214,26 @@ mod tests {
         assert_eq!(get_slow_query_count(), 0);
         log_query_timing("slow_query", "SELECT * FROM data", 600, 10, 500);
         // Counter should increment if we're not in debug mode
+    }
+
+    #[test]
+    fn test_unstarted_timer_never_records_slow_query() {
+        reset_slow_query_count();
+        let timer = QueryTimer::new();
+        assert!(!timer.is_started());
+        assert_eq!(timer.elapsed_ms(), None);
+        // Even with a zero threshold, an unstarted timer (cache hit) records nothing.
+        assert!(!timer.finish("cached_query", "SELECT 1", 1, 0));
+        assert_eq!(get_slow_query_count(), 0);
+    }
+
+    #[test]
+    fn test_started_timer_records_timing() {
+        let mut timer = QueryTimer::new();
+        timer.start();
+        assert!(timer.is_started());
+        assert!(timer.elapsed_ms().is_some());
+        // Threshold of u64::MAX means the query is never considered slow.
+        assert!(!timer.finish("fast_query", "SELECT 1", 1, u64::MAX));
     }
 }
