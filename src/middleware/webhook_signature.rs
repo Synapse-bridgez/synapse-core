@@ -18,6 +18,14 @@
 //! - `X-Webhook-Signature`: `sha256=<hex>`, HMAC-SHA256 over
 //!   `{timestamp}.{body}` keyed by the current (or, during a rotation grace
 //!   window, previous) `anchor_webhook_secret`.
+//!
+//! # Verification cache
+//!
+//! Senders retry deliveries, so the same `(tenant_id, signature)` pair can
+//! arrive several times within a short window. A bounded, TTL-based cache of
+//! *successful* verifications lets duplicate deliveries skip the HMAC work.
+//! Only acceptances are cached (never rejections), and entries expire after a
+//! few seconds so a rotated secret is not honoured past its lifetime.
 
 use crate::cache::webhook::{
     validate_timestamp_within, verify_signature, WebhookSecurityError, DEFAULT_REPLAY_WINDOW_SECS,
@@ -220,6 +228,8 @@ pub async fn verify_anchor_signature(
         );
     }
 
+    cache_insert(cache_key);
+
     let req = Request::from_parts(parts, Body::from(bytes.to_vec()));
     next.run(req).await
 }
@@ -415,5 +425,31 @@ mod tests {
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires DATABASE_URL"]
+    async fn duplicate_delivery_hits_cache() {
+        let app = test_app("s3cr3t").await;
+        let body = b"{\"stellar_account\":\"G...\"}";
+        let ts = now_secs().to_string();
+        let sig = sign("s3cr3t", &ts, body);
+
+        let build = || {
+            Request::builder()
+                .method("POST")
+                .uri("/callback")
+                .header(TIMESTAMP_HEADER, ts.clone())
+                .header(SIGNATURE_HEADER, sig.clone())
+                .body(Body::from(body.to_vec()))
+                .unwrap()
+        };
+
+        let first = app.clone().oneshot(build()).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        assert!(cache_get(&(String::new(), sig.clone())));
+
+        let second = app.oneshot(build()).await.unwrap();
+        assert_eq!(second.status(), StatusCode::OK);
     }
 }

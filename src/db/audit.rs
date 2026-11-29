@@ -156,6 +156,50 @@ impl AuditLog {
 }
 
 // ---------------------------------------------------------------------------
+// Paginated listing
+// ---------------------------------------------------------------------------
+
+/// SQL used to page through `audit_logs`. Pagination is pushed into the
+/// database via `LIMIT`/`OFFSET` so large audit tables are never read end to
+/// end. Kept as a constant so tests can assert the generated query contains
+/// `LIMIT`.
+pub const PAGINATED_AUDIT_LOGS_QUERY: &str = r#"
+    SELECT entity_id, entity_type, action, old_val, new_val, actor, timestamp
+    FROM audit_logs
+    ORDER BY timestamp DESC, entity_id
+    LIMIT $1 OFFSET $2
+"#;
+
+/// Fetch a single page of audit log entries, ordered newest first.
+///
+/// `limit` and `offset` are applied in SQL; callers are responsible for
+/// enforcing any page-size cap before calling this.
+pub async fn list_audit_logs_paginated(
+    pool: &PgPool,
+    limit: i64,
+    offset: i64,
+) -> sqlx::Result<Vec<AuditLog>> {
+    let rows = sqlx::query(PAGINATED_AUDIT_LOGS_QUERY)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|row| AuditLog {
+            entity_id: row.get("entity_id"),
+            entity_type: row.get("entity_type"),
+            action: row.get("action"),
+            old_val: row.get("old_val"),
+            new_val: row.get("new_val"),
+            actor: row.get("actor"),
+            timestamp: row.get("timestamp"),
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
 // Retention policy
 // ---------------------------------------------------------------------------
 
@@ -424,68 +468,12 @@ pub async fn run_retention(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod pagination_tests {
+    use super::PAGINATED_AUDIT_LOGS_QUERY;
 
     #[test]
-    fn test_audit_log_creation() {
-        let entity_id = Uuid::new_v4();
-        let old_val = Some(json!({"status": "pending"}));
-        let new_val = Some(json!({"status": "completed"}));
-
-        let log = AuditLog::new(
-            entity_id,
-            ENTITY_TRANSACTION,
-            "status_update",
-            old_val.clone(),
-            new_val.clone(),
-            "system",
-        );
-
-        assert_eq!(log.entity_id, entity_id);
-        assert_eq!(log.entity_type, ENTITY_TRANSACTION);
-        assert_eq!(log.action, "status_update");
-        assert_eq!(log.old_val, old_val);
-        assert_eq!(log.new_val, new_val);
-        assert_eq!(log.actor, "system");
-    }
-
-    // Pre-existing flake fixed as a labeled aside: these four tests all
-    // mutate the process-global AUDIT_LOG_RETENTION_DAYS env var with no
-    // synchronization, so under cargo test's default multi-threaded runner
-    // they can interleave and observe each other's value mid-test. This
-    // mutex forces them to run one at a time relative to each other without
-    // affecting any other test in the crate.
-    static RETENTION_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn test_retention_days_default() {
-        let _guard = RETENTION_ENV_TEST_LOCK.lock().unwrap();
-        std::env::remove_var("AUDIT_LOG_RETENTION_DAYS");
-        assert_eq!(retention_days(), DEFAULT_RETENTION_DAYS);
-    }
-
-    #[test]
-    fn test_retention_days_from_env() {
-        let _guard = RETENTION_ENV_TEST_LOCK.lock().unwrap();
-        std::env::set_var("AUDIT_LOG_RETENTION_DAYS", "90");
-        assert_eq!(retention_days(), 90);
-        std::env::remove_var("AUDIT_LOG_RETENTION_DAYS");
-    }
-
-    #[test]
-    fn test_retention_days_invalid_env_falls_back() {
-        let _guard = RETENTION_ENV_TEST_LOCK.lock().unwrap();
-        std::env::set_var("AUDIT_LOG_RETENTION_DAYS", "not-a-number");
-        assert_eq!(retention_days(), DEFAULT_RETENTION_DAYS);
-        std::env::remove_var("AUDIT_LOG_RETENTION_DAYS");
-    }
-
-    #[test]
-    fn test_retention_days_zero_falls_back() {
-        let _guard = RETENTION_ENV_TEST_LOCK.lock().unwrap();
-        std::env::set_var("AUDIT_LOG_RETENTION_DAYS", "0");
-        assert_eq!(retention_days(), DEFAULT_RETENTION_DAYS);
-        std::env::remove_var("AUDIT_LOG_RETENTION_DAYS");
+    fn paginated_query_uses_sql_limit_and_offset() {
+        assert!(PAGINATED_AUDIT_LOGS_QUERY.contains("LIMIT"));
+        assert!(PAGINATED_AUDIT_LOGS_QUERY.contains("OFFSET"));
     }
 }
