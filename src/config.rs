@@ -139,7 +139,7 @@ pub(crate) fn parse_replay_window(raw: Option<&str>) -> anyhow::Result<u64> {
 pub struct Config {
     pub app_env: AppEnv,
     pub server_port: u16,
-    pub database_url: String,
+    pub database_url: DatabaseUrl,
     pub database_replica_url: Option<String>,
     /// Connection string for `pg_dump`/`pg_restore` (BackupService). Postgres
     /// refuses to `pg_dump` a table with `FORCE ROW LEVEL SECURITY` (both
@@ -261,7 +261,7 @@ impl Config {
             server_port: env::var("SERVER_PORT")
                 .unwrap_or_else(|_| "3000".to_string())
                 .parse()?,
-            database_url,
+            database_url: DatabaseUrl::parse(&database_url)?,
             database_replica_url: env::var("DATABASE_REPLICA_URL").ok(),
             backup_database_url: env::var("BACKUP_DATABASE_URL").ok(),
             stellar_horizon_url: env::var("STELLAR_HORIZON_URL")
@@ -386,5 +386,47 @@ fn parse_log_format(raw: &str) -> anyhow::Result<LogFormat> {
         "text" => Ok(LogFormat::Text),
         "json" => Ok(LogFormat::Json),
         _ => anyhow::bail!("LOG_FORMAT must be 'text' or 'json'"),
+    }
+}
+
+#[cfg(test)]
+mod database_url_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_postgres_schemes() {
+        assert!(DatabaseUrl::parse("postgres://u:p@localhost:5432/db").is_ok());
+        assert!(DatabaseUrl::parse("postgresql://localhost/db").is_ok());
+    }
+
+    #[test]
+    fn rejects_empty_and_other_schemes() {
+        assert_eq!(DatabaseUrl::parse("").unwrap_err(), DatabaseUrlError::Empty);
+        assert_eq!(DatabaseUrl::parse("   ").unwrap_err(), DatabaseUrlError::Empty);
+        assert_eq!(
+            DatabaseUrl::parse("mysql://localhost/db").unwrap_err(),
+            DatabaseUrlError::UnsupportedScheme
+        );
+    }
+
+    #[test]
+    fn debug_and_display_hide_the_password() {
+        let url = DatabaseUrl::parse("postgres://synapse:hunter2@localhost:5432/db").unwrap();
+        assert!(!format!("{url:?}").contains("hunter2"));
+        assert!(!format!("{url}").contains("hunter2"));
+        assert_eq!(url.redacted(), "postgres://synapse:****@localhost:5432/db");
+        assert_eq!(url.as_str(), "postgres://synapse:hunter2@localhost:5432/db");
+    }
+
+    #[test]
+    fn urls_without_a_password_are_left_alone() {
+        let url = DatabaseUrl::parse("postgres://localhost:5432/db").unwrap();
+        assert_eq!(url.redacted(), "postgres://localhost:5432/db");
+    }
+
+    #[test]
+    fn derefs_to_str() {
+        let url = DatabaseUrl::parse("postgres://localhost/db").unwrap();
+        assert!(url.starts_with("postgres://"));
     }
 }
