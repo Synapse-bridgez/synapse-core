@@ -69,17 +69,9 @@ if state
 }
 ```
 
-For anything gating per-tenant or per-account behavior, use the scoped variant:
+### Flag values are typed
 
-```rust
-let enabled = state
-    .feature_flags
-    .is_enabled_for_tenant("new_asset_support", &tenant_id)
-    .await?;
-```
-
-See `src/handlers/feature_flag_examples.rs` for complete handler examples
-(`example_handler`, `new_asset_handler`, `advanced_handler`).
+A flag's state is a boolean end to end. `FeatureFlag.enabled` is a `bool`, the `feature_flags.enabled` column is `BOOLEAN NOT NULL`, and `PUT /admin/flags/:name` takes `{"enabled": true | false}`. `is_enabled` and the `is_enabled_for_*` methods return `bool`, so callers branch on the result directly and never compare strings such as `"true"`. A value that is not a boolean is rejected by the API and by the database, so there is no malformed value to default to `false` or to log.
 
 ### Managing Flags via API
 

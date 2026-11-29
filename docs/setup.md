@@ -50,6 +50,16 @@ git clone https://github.com/synapse-bridgez/synapse-core.git
 cd synapse-core
 ```
 
+> **Contributing?** Fork the repository and clone your fork instead, then work from the `develop` branch. `CONTRIBUTING.md` requires all contributions to be made against `develop`, so branch from it and open your pull request against it:
+>
+> ```bash
+> git checkout develop
+> git pull origin develop
+> git checkout -b feat/your-feature
+> ```
+>
+> Cloning only to run the service locally does not need a branch change.
+
 ---
 
 ## 2. Environment Variables
@@ -335,3 +345,13 @@ synapse-core/
 | `SQLX_OFFLINE` errors in CI           | Run `cargo sqlx prepare` locally to generate offline query data |
 | Port already in use                    | Change `SERVER_PORT` in `.env` or stop the conflicting process |
 | Docker connection refused to Postgres  | Use `host.docker.internal` or `172.17.0.1` instead of `localhost` |
+
+## Missing configuration
+
+If required settings are missing, startup reports all of them in one error instead of stopping at the first. For example, with `DATABASE_URL` and `ANCHOR_WEBHOOK_SECRET` unset:
+
+```
+missing required environment variables: DATABASE_URL, ANCHOR_WEBHOOK_SECRET
+```
+
+Values that are present but invalid (an empty URL, a malformed `STELLAR_HORIZON_URL`, port `0`) are likewise listed together, separated by `;`.
