@@ -953,4 +953,18 @@ mod tests {
         let too_long_key = "a".repeat(IDEMPOTENCY_KEY_MAX_LENGTH + 1);
         assert!(validate_idempotency_key(&too_long_key).is_err());
     }
+
+    #[test]
+    fn test_rejects_empty_whitespace_and_overlength_without_storing() {
+        // Empty/whitespace must be rejected (not normalized to empty key).
+        let empty_err = validate_idempotency_key("").unwrap_err();
+        assert!(empty_err.to_string().contains("must not be empty"));
+        let ws_err = validate_idempotency_key("   ").unwrap_err();
+        assert!(ws_err.to_string().contains("must not be empty"));
+
+        // Over-length must be rejected (not truncated).
+        let over = "k".repeat(IDEMPOTENCY_KEY_MAX_LENGTH + 1);
+        let over_err = validate_idempotency_key(&over).unwrap_err();
+        assert!(over_err.to_string().contains("maximum length"));
+    }
 }
