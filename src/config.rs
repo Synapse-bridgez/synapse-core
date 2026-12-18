@@ -197,6 +197,8 @@ pub struct Config {
     pub processor_scaling_factor: f64,
     // Slow query logging
     pub slow_query_threshold_ms: u64,
+    pub feature_flag_cache_ttl_secs: u64,
+    pub feature_flag_cache_max_entries: usize,
     // Settlement batch limits
     pub settlement_max_batch_size: usize,
     pub settlement_min_tx_count: usize,
@@ -365,6 +367,12 @@ impl Config {
                 .parse()?,
             settlement_min_tx_count: env::var("SETTLEMENT_MIN_TX_COUNT")
                 .unwrap_or_else(|_| "1".to_string())
+                .parse()?,
+            feature_flag_cache_ttl_secs: env::var("FEATURE_FLAG_CACHE_TTL_SECS")
+                .unwrap_or_else(|_| "30".to_string())
+                .parse()?,
+            feature_flag_cache_max_entries: env::var("FEATURE_FLAG_CACHE_MAX_ENTRIES")
+                .unwrap_or_else(|_| "1024".to_string())
                 .parse()?,
         })
     }
