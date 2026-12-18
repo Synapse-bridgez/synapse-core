@@ -25,6 +25,7 @@
 //! | `transaction_processor_stage_executions_total` | Counter | Stage executions, labeled by stage (verifies rollout-percentage gating in prod) |
 //! | `webhook_delivery_total`          | Counter    | Webhook delivery attempts, labeled by outcome and endpoint_id |
 //! | `webhook_circuit_breaker_transitions_total` | Counter | CB state transitions, labeled by transition type |
+//! | `circuit_breaker_opened_total`     | Counter    | Circuit breaker transitions into Open, labeled by breaker name |
 //! | `webhook_rate_limit_self_healed_total` | Counter | Rate-limit counters found without a TTL and self-healed |
 //! | `admin_audit_search_requests_total` | Counter | Requests to GET /admin/audit/search (newly mounted; see docs/audit-compliance-admin-endpoints.md) |
 //! | `admin_compliance_report_requests_total` | Counter | Requests to the compliance report endpoints, labeled by operation (newly mounted) |
@@ -310,6 +311,15 @@ pub fn webhook_circuit_breaker_transitions_total() -> Counter<u64> {
     meter()
         .u64_counter("webhook_circuit_breaker_transitions_total")
         .with_description("Webhook circuit breaker state transitions, labeled by transition type")
+        .init()
+}
+
+/// Counter for generic circuit breaker transitions into Open state,
+/// labeled by `breaker_name`.
+pub fn circuit_breaker_opened_total() -> Counter<u64> {
+    meter()
+        .u64_counter("circuit_breaker_opened_total")
+        .with_description("Number of times a circuit breaker transitioned to the open state")
         .init()
 }
 
