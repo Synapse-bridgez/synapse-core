@@ -352,9 +352,14 @@ impl Config {
             processor_scaling_factor: env::var("PROCESSOR_SCALING_FACTOR")
                 .unwrap_or_else(|_| "0.5".to_string())
                 .parse()?,
-            slow_query_threshold_ms: env::var("SLOW_QUERY_THRESHOLD_MS")
-                .unwrap_or_else(|_| "500".to_string())
-                .parse()?,
+            slow_query_threshold_ms: {
+                let raw = env::var("SLOW_QUERY_THRESHOLD_MS").unwrap_or_else(|_| "500".to_string());
+                crate::db::slow_query::SlowQueryLogger::new(raw.trim().parse::<u64>().map_err(|e| {
+                    anyhow::anyhow!("invalid SLOW_QUERY_THRESHOLD_MS={raw:?}: {e}")
+                })?)
+                .map_err(|e| anyhow::anyhow!(e))?
+                .threshold_ms()
+            },
             settlement_max_batch_size: env::var("SETTLEMENT_MAX_BATCH_SIZE")
                 .unwrap_or_else(|_| "10000".to_string())
                 .parse()?,
