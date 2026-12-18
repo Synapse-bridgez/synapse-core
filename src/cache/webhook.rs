@@ -181,6 +181,7 @@ pub fn verify_signature(
         return Err(WebhookSecurityError::SecretNotConfigured);
     }
 
+    // Strip the scheme prefix explicitly (e.g. "sha256=").
     let hex_sig = signature
         .strip_prefix("sha256=")
         .ok_or(WebhookSecurityError::InvalidSignature)?;
@@ -194,6 +195,12 @@ pub fn verify_signature(
 
     let expected = mac.finalize().into_bytes();
     let expected_hex = hex::encode(expected);
+
+    // Reject a header whose digest length does not match before comparing.
+    // (Also rejects trailing whitespace / malformed hex deterministically.)
+    if hex_sig.len() != expected_hex.len() {
+        return Err(WebhookSecurityError::InvalidSignature);
+    }
 
     if !constant_time_eq(hex_sig.as_bytes(), expected_hex.as_bytes()) {
         return Err(WebhookSecurityError::InvalidSignature);
@@ -359,6 +366,20 @@ mod tests {
         let body = b"{\"event\":\"payment.completed\"}";
         let sig = make_sig(secret, &ts, body);
         assert!(verify_signature(secret, &ts, body, &sig).is_ok());
+    }
+
+    #[test]
+    fn verify_signature_rejects_wrong_length_and_trailing_whitespace() {
+        let secret = b"test-secret";
+        let ts = now_secs().to_string();
+        let body = b"{\"event\":\"payment.completed\"}";
+        let valid = make_sig(secret, &ts, body);
+        let wrong_length = "sha256=abcd";
+        let trailing_ws = format!("{valid} ");
+
+        assert!(verify_signature(secret, &ts, body, &valid).is_ok());
+        assert!(verify_signature(secret, &ts, body, wrong_length).is_err());
+        assert!(verify_signature(secret, &ts, body, &trailing_ws).is_err());
     }
 
     #[test]
