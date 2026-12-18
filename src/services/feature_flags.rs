@@ -3,18 +3,26 @@ use serde_json::json;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
-/// How often the in-memory flag snapshot is refreshed from the database.
-/// Flag changes made directly in the database become visible within this
-/// window; changes made through this service refresh the snapshot eagerly.
-pub const FLAG_REFRESH_INTERVAL: Duration = Duration::from_secs(30);
+/// Default TTL for cached flag lookups.
+pub const DEFAULT_FLAG_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Default maximum number of cached flag entries.
+pub const DEFAULT_FLAG_CACHE_MAX_ENTRIES: usize = 1024;
 
 #[derive(Clone)]
 pub struct FeatureFlagService {
     pool: PgPool,
-    snapshot: Arc<RwLock<HashMap<String, FlagSnapshotEntry>>>,
+    cache: Arc<RwLock<HashMap<String, CacheEntry>>>,
+    cache_ttl: Duration,
+    max_entries: usize,
+}
+
+#[derive(Debug, Clone)]
+struct CacheEntry {
+    value: Option<FlagSnapshotEntry>,
+    expires_at: Instant,
 }
 
 #[derive(Debug, Clone)]
@@ -49,52 +57,105 @@ pub struct FlagAuditEntry {
 
 impl FeatureFlagService {
     pub fn new(pool: PgPool) -> Self {
+        Self::new_with_cache(pool, DEFAULT_FLAG_CACHE_TTL, DEFAULT_FLAG_CACHE_MAX_ENTRIES)
+    }
+
+    /// Creates a service with an explicit cache TTL and maximum entry count.
+    pub fn new_with_cache(pool: PgPool, cache_ttl: Duration, max_entries: usize) -> Self {
         Self {
             pool,
-            snapshot: Arc::new(RwLock::new(HashMap::new())),
+            cache: Arc::new(RwLock::new(HashMap::new())),
+            cache_ttl,
+            max_entries: max_entries.max(1),
         }
     }
 
-    /// Loads the full flag set into the in-memory snapshot. Call once at
-    /// startup and then periodically (see [`Self::spawn_refresh_task`]).
+    fn cache_ttl(&self) -> Duration {
+        self.cache_ttl
+    }
+
+    async fn get_entry(&self, flag_name: &str) -> Result<Option<FlagSnapshotEntry>, sqlx::Error> {
+        // Fast path: fresh cached value.
+        {
+            let cache = self.cache.read().await;
+            if let Some(entry) = cache.get(flag_name) {
+                if entry.expires_at > Instant::now() {
+                    return Ok(entry.value.clone());
+                }
+            }
+        }
+
+        // Miss/expired: fetch a single flag from the database.
+        let row = sqlx::query_as::<_, FeatureFlag>(
+            "SELECT name, enabled, description, rollout_percentage, COALESCE(depends_on, '{}') as depends_on FROM feature_flags WHERE name = $1",
+        )
+        .bind(flag_name)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        let value = row.map(|f| FlagSnapshotEntry {
+            enabled: f.enabled,
+            rollout_percentage: f.rollout_percentage,
+        });
+
+        let mut cache = self.cache.write().await;
+        // Evict one expired/oldest entry if at capacity (simple bound).
+        if cache.len() >= self.max_entries && !cache.contains_key(flag_name) {
+            if let Some(expired_key) = cache
+                .iter()
+                .find(|(_, v)| v.expires_at <= Instant::now())
+                .map(|(k, _)| k.clone())
+            {
+                cache.remove(&expired_key);
+            } else if let Some(first_key) = cache.keys().next().cloned() {
+                cache.remove(&first_key);
+            }
+        }
+        cache.insert(
+            flag_name.to_string(),
+            CacheEntry {
+                value: value.clone(),
+                expires_at: Instant::now() + self.cache_ttl(),
+            },
+        );
+
+        Ok(value)
+    }
+
+    async fn invalidate(&self, flag_name: &str) {
+        let mut cache = self.cache.write().await;
+        cache.remove(flag_name);
+    }
+
+    /// Refreshes cached entries from the database.
+    ///
+    /// This keeps compatibility with callers that trigger a manual refresh.
     pub async fn refresh(&self) -> Result<(), sqlx::Error> {
         let flags = sqlx::query_as::<_, FeatureFlag>(
             "SELECT name, enabled, description, rollout_percentage, COALESCE(depends_on, '{}') as depends_on FROM feature_flags",
         )
         .fetch_all(&self.pool)
         .await?;
-
-        let mut snapshot = self.snapshot.write().await;
-        *snapshot = flags
-            .into_iter()
-            .map(|f| {
-                (
-                    f.name,
-                    FlagSnapshotEntry {
-                        enabled: f.enabled,
-                        rollout_percentage: f.rollout_percentage,
-                    },
-                )
-            })
-            .collect();
-        Ok(())
-    }
-
-    /// Spawns a background task that refreshes the snapshot every
-    /// [`FLAG_REFRESH_INTERVAL`]. Errors are logged and the previous snapshot
-    /// is retained so a transient DB failure does not disable all flags.
-    pub fn spawn_refresh_task(&self) {
-        let service = self.clone();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(FLAG_REFRESH_INTERVAL);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                ticker.tick().await;
-                if let Err(err) = service.refresh().await {
-                    tracing::warn!(error = %err, "feature flag snapshot refresh failed");
+        let mut cache = self.cache.write().await;
+        let now = Instant::now();
+        for f in flags {
+            if cache.len() >= self.max_entries && !cache.contains_key(&f.name) {
+                if let Some(first_key) = cache.keys().next().cloned() {
+                    cache.remove(&first_key);
                 }
             }
-        });
+            cache.insert(
+                f.name,
+                CacheEntry {
+                    value: Some(FlagSnapshotEntry {
+                        enabled: f.enabled,
+                        rollout_percentage: f.rollout_percentage,
+                    }),
+                    expires_at: now + self.cache_ttl,
+                },
+            );
+        }
+        Ok(())
     }
 
     /// Checks whether a flag is enabled, **ignoring `rollout_percentage`
@@ -105,8 +166,7 @@ impl FeatureFlagService {
     /// a process-wide toggle); anything gating per-request/per-tenant/
     /// per-account behavior should use [`Self::is_enabled_for_key`] instead.
     pub async fn is_enabled_ignoring_rollout(&self, flag_name: &str) -> Result<bool, sqlx::Error> {
-        let snapshot = self.snapshot.read().await;
-        Ok(snapshot.get(flag_name).map(|f| f.enabled).unwrap_or(false))
+        Ok(self.get_entry(flag_name).await?.map(|f| f.enabled).unwrap_or(false))
     }
 
     /// Checks whether a flag is enabled for a given tenant, correctly
@@ -132,25 +192,22 @@ impl FeatureFlagService {
         flag_name: &str,
         key: &str,
     ) -> Result<bool, sqlx::Error> {
-        let snapshot = self.snapshot.read().await;
+        let Some(entry) = self.get_entry(flag_name).await? else {
+            return Ok(false);
+        };
 
-        match snapshot.get(flag_name) {
-            None => Ok(false),
-            Some(entry) => {
-                if !entry.enabled {
-                    return Ok(false);
-                }
+        if !entry.enabled {
+            return Ok(false);
+        }
 
-                if let Some(percentage) = entry.rollout_percentage {
-                    if percentage < 100 {
-                        let hash = Self::hash_key_flag(key, flag_name);
-                        return Ok((hash % 100) < (percentage as u64));
-                    }
-                }
-
-                Ok(true)
+        if let Some(percentage) = entry.rollout_percentage {
+            if percentage < 100 {
+                let hash = Self::hash_key_flag(key, flag_name);
+                return Ok((hash % 100) < (percentage as u64));
             }
         }
+
+        Ok(true)
     }
 
     fn hash_key_flag(key: &str, flag_name: &str) -> u64 {
@@ -164,8 +221,12 @@ impl FeatureFlagService {
     }
 
     pub async fn get_all_flags(&self) -> Result<HashMap<String, bool>, sqlx::Error> {
-        let snapshot = self.snapshot.read().await;
-        Ok(snapshot.iter().map(|(k, v)| (k.clone(), v.enabled)).collect())
+        let flags = sqlx::query_as::<_, FeatureFlag>(
+            "SELECT name, enabled, description, rollout_percentage, COALESCE(depends_on, '{}') as depends_on FROM feature_flags",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(flags.into_iter().map(|f| (f.name, f.enabled)).collect())
     }
 
     pub async fn get_all(&self) -> Result<HashMap<String, bool>, sqlx::Error> {
@@ -204,8 +265,8 @@ impl FeatureFlagService {
             .await;
         }
 
-        // Keep the snapshot in sync so the change is visible immediately.
-        let _ = self.refresh().await;
+        // Invalidate the cached entry so the next read sees the new value immediately.
+        self.invalidate(name).await;
 
         Ok(flag)
     }
@@ -246,8 +307,8 @@ impl FeatureFlagService {
             .await;
         }
 
-        // Keep the snapshot in sync so the change is visible immediately.
-        let _ = self.refresh().await;
+        // Invalidate the cached entry so the next read sees the new value immediately.
+        self.invalidate(name).await;
 
         Ok(flag)
     }

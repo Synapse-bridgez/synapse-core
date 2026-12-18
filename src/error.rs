@@ -236,6 +236,11 @@ pub fn get_all_error_codes() -> Vec<ErrorCode> {
             http_status: codes::REDIS_001.1,
             description: codes::REDIS_001.2,
         },
+        ErrorCode {
+            code: codes::CIRCUIT_BREAKER_001.0,
+            http_status: codes::CIRCUIT_BREAKER_001.1,
+            description: codes::CIRCUIT_BREAKER_001.2,
+        },
     ]
 }
 

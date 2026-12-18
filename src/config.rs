@@ -197,6 +197,8 @@ pub struct Config {
     pub processor_scaling_factor: f64,
     // Slow query logging
     pub slow_query_threshold_ms: u64,
+    pub feature_flag_cache_ttl_secs: u64,
+    pub feature_flag_cache_max_entries: usize,
     // Settlement batch limits
     pub settlement_max_batch_size: usize,
     pub settlement_min_tx_count: usize,
@@ -352,14 +354,25 @@ impl Config {
             processor_scaling_factor: env::var("PROCESSOR_SCALING_FACTOR")
                 .unwrap_or_else(|_| "0.5".to_string())
                 .parse()?,
-            slow_query_threshold_ms: env::var("SLOW_QUERY_THRESHOLD_MS")
-                .unwrap_or_else(|_| "500".to_string())
-                .parse()?,
+            slow_query_threshold_ms: {
+                let raw = env::var("SLOW_QUERY_THRESHOLD_MS").unwrap_or_else(|_| "500".to_string());
+                crate::db::slow_query::SlowQueryLogger::new(raw.trim().parse::<u64>().map_err(|e| {
+                    anyhow::anyhow!("invalid SLOW_QUERY_THRESHOLD_MS={raw:?}: {e}")
+                })?)
+                .map_err(|e| anyhow::anyhow!(e))?
+                .threshold_ms()
+            },
             settlement_max_batch_size: env::var("SETTLEMENT_MAX_BATCH_SIZE")
                 .unwrap_or_else(|_| "10000".to_string())
                 .parse()?,
             settlement_min_tx_count: env::var("SETTLEMENT_MIN_TX_COUNT")
                 .unwrap_or_else(|_| "1".to_string())
+                .parse()?,
+            feature_flag_cache_ttl_secs: env::var("FEATURE_FLAG_CACHE_TTL_SECS")
+                .unwrap_or_else(|_| "30".to_string())
+                .parse()?,
+            feature_flag_cache_max_entries: env::var("FEATURE_FLAG_CACHE_MAX_ENTRIES")
+                .unwrap_or_else(|_| "1024".to_string())
                 .parse()?,
         })
     }
