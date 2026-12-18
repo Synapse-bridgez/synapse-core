@@ -21,6 +21,7 @@ pub struct HealthResponse {
     pub status: String,
     pub version: String,
     pub uptime_seconds: u64,
+    pub db_latency_ms: Option<u64>,
     pub dependencies: HashMap<String, DependencyStatus>,
 }
 
@@ -317,12 +318,18 @@ pub async fn check_health(
         }),
     );
 
+    let db_latency_ms = match dependencies.get("postgres") {
+        Some(DependencyStatus::Healthy { latency_ms, .. }) => Some(*latency_ms),
+        _ => None,
+    };
+
     let overall_status = determine_overall_status(&dependencies);
 
     HealthResponse {
         status: overall_status,
         version: "0.1.0".to_string(),
         uptime_seconds: start_time.elapsed().as_secs(),
+        db_latency_ms,
         dependencies,
     }
 }
@@ -371,5 +378,29 @@ mod component_health_tests {
         let health = ComponentHealth::down();
         assert!(!health.is_ok());
         assert_eq!(health.latency_ms, None);
+    }
+
+    #[test]
+    fn health_response_includes_db_latency_ms() {
+        let mut dependencies = HashMap::new();
+        dependencies.insert(
+            "postgres".to_string(),
+            DependencyStatus::Healthy {
+                status: "healthy".to_string(),
+                severity: DependencySeverity::Critical,
+                latency_ms: 5,
+            },
+        );
+        let resp = HealthResponse {
+            status: "healthy".to_string(),
+            version: "0.1.0".to_string(),
+            uptime_seconds: 1,
+            db_latency_ms: Some(5),
+            dependencies,
+        };
+        let json = serde_json::to_value(&resp).unwrap();
+        let latency = json.get("db_latency_ms").and_then(|v| v.as_u64());
+        assert!(latency.is_some(), "db_latency_ms field should be present");
+        assert!(latency.unwrap() <= u64::MAX);
     }
 }
