@@ -14,9 +14,9 @@ mod tests {
     /// Test that the unified transition definitions are consistent with original behavior.
     #[test]
     fn unified_settlement_transitions_match_original() {
-        // These are all the transitions that were valid in the original valid_transition function.
+        // Valid settlement transitions. Terminal states (completed, failed, voided)
+        // have no outgoing transitions.
         let expected_valid = vec![
-            ("completed", "pending_review"),
             ("pending_review", "disputed"),
             ("pending_review", "voided"),
             ("pending_review", "completed"),
@@ -40,9 +40,12 @@ mod tests {
         // always valid — see its doc comment and
         // src/validation/state_transitions.rs::test_same_state_always_valid.
         let expected_invalid = vec![
+            ("completed", "pending_review"), // terminal: cannot reopen
             ("completed", "voided"),
+            ("completed", "disputed"),
+            ("failed", "pending_review"), // terminal
+            ("voided", "completed"),      // terminal
             ("adjusted", "disputed"),
-            ("voided", "completed"),
             ("processing", "anything"), // non-existent state
         ];
 
@@ -152,14 +155,9 @@ mod tests {
         );
     }
 
-    /// Test specific settlement dispute path: completed → pending_review → disputed
+    /// Test specific settlement dispute path: pending_review → disputed
     #[test]
     fn settlement_dispute_path() {
-        assert!(is_valid_transition(
-            "completed",
-            "pending_review",
-            SETTLEMENT_TRANSITIONS
-        ));
         assert!(is_valid_transition(
             "pending_review",
             "disputed",
@@ -167,14 +165,9 @@ mod tests {
         ));
     }
 
-    /// Test settlement void path: completed → pending_review → voided
+    /// Test settlement void path: pending_review → voided
     #[test]
     fn settlement_void_path() {
-        assert!(is_valid_transition(
-            "completed",
-            "pending_review",
-            SETTLEMENT_TRANSITIONS
-        ));
         assert!(is_valid_transition(
             "pending_review",
             "voided",
@@ -182,15 +175,10 @@ mod tests {
         ));
     }
 
-    /// Test settlement adjustment path: completed → pending_review → disputed → adjusted
+    /// Test settlement adjustment path: pending_review → disputed → adjusted → completed (terminal)
     #[test]
     fn settlement_adjustment_path() {
         assert!(is_valid_transition(
-            "completed",
-            "pending_review",
-            SETTLEMENT_TRANSITIONS
-        ));
-        assert!(is_valid_transition(
             "pending_review",
             "disputed",
             SETTLEMENT_TRANSITIONS
@@ -203,6 +191,12 @@ mod tests {
         assert!(is_valid_transition(
             "adjusted",
             "completed",
+            SETTLEMENT_TRANSITIONS
+        ));
+        // completed is terminal: no further transitions out
+        assert!(!is_valid_transition(
+            "completed",
+            "pending_review",
             SETTLEMENT_TRANSITIONS
         ));
     }

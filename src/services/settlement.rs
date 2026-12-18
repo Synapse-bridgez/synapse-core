@@ -352,8 +352,8 @@ impl SettlementService {
         })?;
 
         if !is_valid_transition(&current.status, new_status, SETTLEMENT_TRANSITIONS) {
-            return Err(AppError::BadRequest(format!(
-                "invalid transition: {} -> {}",
+            return Err(AppError::InvalidStatusTransition(format!(
+                "Cannot transition from '{}' to '{}'",
                 current.status, new_status
             )));
         }
