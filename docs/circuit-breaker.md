@@ -113,6 +113,11 @@ cargo test --bin synapse-core stellar::client::tests::test_circuit_breaker
 | Half-Open | The probe succeeds                                 | Closed (failure count, `opened_at` and `last_error` are cleared) |
 | Half-Open | The probe fails                                    | Open (`opened_at` is reset, so a new `reset_timeout` starts) |
 
+When the breaker is open (or re-opened after a failed half-open probe), the
+returned error includes the last triggering failure message. The breaker also
+stores `last_error` and `opened_at` in its in-memory state (and persisted Redis
+state) so operators can see why the circuit opened.
+
 ### How the probe works
 
 - There is no separate probe request. The first call that arrives after the reset timeout moves the breaker to Half-Open and is executed as the probe.
