@@ -604,7 +604,7 @@ cargo test
 2. **Check migration safety (if applicable):**
 
 ```bash
-./scripts/check-migration-safety.sh
+./scripts/check-migration-safety.sh migrations
 ```
 
 3. **Update documentation:**
