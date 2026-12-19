@@ -84,6 +84,11 @@ DATABASE_URL=postgres://synapse:synapse@localhost:5432/synapse
 STELLAR_HORIZON_URL=https://horizon-testnet.stellar.org
 ```
 
+> The table above covers only the most common settings. For the complete list of
+> environment variables read by the service — including types, defaults, and
+> required/optional status — see the
+> [Configuration Reference](configuration-reference.md).
+
 ### Multi-Region Failover Configuration
 
 `.env.example.failover` is an alternative example env file for deployments that use a
