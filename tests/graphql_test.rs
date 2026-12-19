@@ -385,3 +385,57 @@ async fn test_force_complete_transaction_concurrent_calls_only_one_succeeds() {
         .unwrap();
     assert_eq!(status, "completed");
 }
+
+// ---------------------------------------------------------------------------
+// Validation error path regression test (#1802): a validation failure on a
+// nested input must report the full dotted field path so screen-reader users
+// can locate the offending field.
+// ---------------------------------------------------------------------------
+
+#[ignore = "Requires Docker/external services"]
+#[tokio::test]
+async fn test_graphql_validation_error_includes_nested_field_path() {
+    let Some((client, graphql_url, _callback_url, _pool)) = spawn_test_app().await else {
+        println!("Skipping test: DATABASE_URL not set");
+        return;
+    };
+
+    // Submit a nested input with an invalid amount (negative / non-numeric).
+    let mutation = json!({
+        "query": "mutation { createTransaction(input: { stellarAccount: \"GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\", amount: \"not-a-number\", assetCode: \"USD\" }) { id } }"
+    });
+    let res = client
+        .post(&graphql_url)
+        .header("Authorization", "Bearer admin-secret-key")
+        .json(&mutation)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = res.json().await.unwrap();
+    let errors = body["errors"]
+        .as_array()
+        .expect("expected an errors array for the invalid nested input");
+    assert!(!errors.is_empty(), "expected validation errors, got: {:?}", body);
+
+    let has_path = errors.iter().any(|e| {
+        let message_has_path = e["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("input.amount");
+        let extensions_path = e["extensions"]["path"]
+            .as_str()
+            .map(|p| p.contains("amount"))
+            .unwrap_or(false)
+            || e["extensions"]["path"]
+                .as_array()
+                .map(|arr| arr.iter().any(|v| v.as_str() == Some("amount")))
+                .unwrap_or(false);
+        message_has_path || extensions_path
+    });
+    assert!(
+        has_path,
+        "expected validation error to include the nested field path (input.amount), got: {:?}",
+        errors
+    );
+}

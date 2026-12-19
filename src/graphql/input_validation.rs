@@ -13,29 +13,68 @@ const MAX_FILTER_FIELD_LENGTH: usize = 256;
 pub const MAX_QUERY_LIMIT: i64 = 1000;
 
 /// Error returned when a GraphQL input field fails validation.
+///
+/// Every variant carries the dotted `path` of the offending field (e.g.
+/// `input.amount`) so clients — including screen readers — can announce
+/// exactly which input failed.
 #[derive(Debug, thiserror::Error)]
 pub enum InputValidationError {
-    #[error("Field '{field}' is too long (max {max} chars)")]
-    FieldTooLong { field: &'static str, max: usize },
+    #[error("Field '{path}' is too long (max {max} chars)")]
+    FieldTooLong { path: String, max: usize },
 
-    #[error("Field '{field}' has an unrecognised value '{value}'")]
-    InvalidValue { field: &'static str, value: String },
+    #[error("Field '{path}' has an unrecognised value '{value}'")]
+    InvalidValue { path: String, value: String },
 
-    #[error("Field '{field}' contains disallowed characters")]
-    InvalidCharacters { field: &'static str },
+    #[error("Field '{path}' contains disallowed characters")]
+    InvalidCharacters { path: String },
 
-    #[error("Limit {value} exceeds the maximum of {max}")]
-    LimitExceeded { value: i64, max: i64 },
+    #[error("Limit {value} for '{path}' exceeds the maximum of {max}")]
+    LimitExceeded {
+        path: String,
+        value: i64,
+        max: i64,
+    },
 
-    #[error("Additional properties are not allowed (\"{field}\" was unexpected)")]
-    UnknownField { field: String },
+    #[error("Additional properties are not allowed (\"{path}\" was unexpected)")]
+    UnknownField { path: String },
 }
 
 impl InputValidationError {
+    /// Returns the dotted path of the field that failed validation.
+    pub fn path(&self) -> &str {
+        match self {
+            InputValidationError::FieldTooLong { path, .. }
+            | InputValidationError::InvalidValue { path, .. }
+            | InputValidationError::InvalidCharacters { path }
+            | InputValidationError::LimitExceeded { path, .. }
+            | InputValidationError::UnknownField { path } => path,
+        }
+    }
+
+    /// Prefixes the field path with `prefix` (e.g. `"input"`), producing a
+    /// dotted path such as `input.amount`.
+    pub fn with_prefix(mut self, prefix: &str) -> Self {
+        if prefix.is_empty() {
+            return self;
+        }
+        let prefixed = format!("{prefix}.{}", self.path());
+        match &mut self {
+            InputValidationError::FieldTooLong { path, .. }
+            | InputValidationError::InvalidValue { path, .. }
+            | InputValidationError::InvalidCharacters { path }
+            | InputValidationError::LimitExceeded { path, .. }
+            | InputValidationError::UnknownField { path } => *path = prefixed,
+        }
+        self
+    }
+
     /// Converts this validation error into a GraphQL error carrying the
-    /// stable `VALIDATION_ERROR` code (see [`crate::graphql::error`]).
+    /// stable `VALIDATION_ERROR` code (see [`crate::graphql::error`]) and an
+    /// additive `path` extension entry naming the offending field.
     pub fn into_gql_error(self) -> async_graphql::Error {
-        crate::graphql::error::GraphQlError::Validation(self.to_string()).into()
+        let path = self.path().to_string();
+        crate::graphql::error::GraphQlError::Validation(self.to_string())
+            .into_error_with_path(Some(path))
     }
 }
 
@@ -49,11 +88,29 @@ pub fn validate_known_fields<'a, I>(fields: I, allowed: &[&str]) -> Result<(), I
 where
     I: IntoIterator<Item = &'a str>,
 {
+    validate_known_fields_at(fields, allowed, "")
+}
+
+/// Path-aware variant of [`validate_known_fields`].
+///
+/// `prefix` is prepended to the offending field name so the reported path is
+/// e.g. `input.amount` rather than just `amount`.
+pub fn validate_known_fields_at<'a, I>(
+    fields: I,
+    allowed: &[&str],
+    prefix: &str,
+) -> Result<(), InputValidationError>
+where
+    I: IntoIterator<Item = &'a str>,
+{
     for field in fields {
         if !allowed.contains(&field) {
-            return Err(InputValidationError::UnknownField {
-                field: field.to_string(),
-            });
+            let path = if prefix.is_empty() {
+                field.to_string()
+            } else {
+                format!("{prefix}.{field}")
+            };
+            return Err(InputValidationError::UnknownField { path });
         }
     }
 
@@ -66,16 +123,21 @@ where
 /// and to surface typos at the API boundary rather than silently returning
 /// empty result sets.
 pub fn validate_status(status: &str) -> Result<(), InputValidationError> {
+    validate_status_at(status, "status")
+}
+
+/// Path-aware variant of [`validate_status`].
+pub fn validate_status_at(status: &str, path: &str) -> Result<(), InputValidationError> {
     if status.len() > MAX_FILTER_FIELD_LENGTH {
         return Err(InputValidationError::FieldTooLong {
-            field: "status",
+            path: path.to_string(),
             max: MAX_FILTER_FIELD_LENGTH,
         });
     }
 
     if !ALLOWED_STATUSES.contains(&status) {
         return Err(InputValidationError::InvalidValue {
-            field: "status",
+            path: path.to_string(),
             value: status.to_string(),
         });
     }
@@ -88,16 +150,21 @@ pub fn validate_status(status: &str) -> Result<(), InputValidationError> {
 /// Asset codes are short alphanumeric identifiers (e.g. `USDC`, `XLM`).
 /// Only ASCII alphanumeric characters and hyphens are permitted.
 pub fn validate_asset_code(code: &str) -> Result<(), InputValidationError> {
+    validate_asset_code_at(code, "asset_code")
+}
+
+/// Path-aware variant of [`validate_asset_code`].
+pub fn validate_asset_code_at(code: &str, path: &str) -> Result<(), InputValidationError> {
     if code.len() > MAX_FILTER_FIELD_LENGTH {
         return Err(InputValidationError::FieldTooLong {
-            field: "asset_code",
+            path: path.to_string(),
             max: MAX_FILTER_FIELD_LENGTH,
         });
     }
 
     if !code.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return Err(InputValidationError::InvalidCharacters {
-            field: "asset_code",
+            path: path.to_string(),
         });
     }
 
@@ -110,16 +177,21 @@ pub fn validate_asset_code(code: &str) -> Result<(), InputValidationError> {
 /// allowlist is applied here; cryptographic verification of the checksum is
 /// delegated to the Stellar SDK at the service layer.
 pub fn validate_stellar_account(account: &str) -> Result<(), InputValidationError> {
+    validate_stellar_account_at(account, "stellar_account")
+}
+
+/// Path-aware variant of [`validate_stellar_account`].
+pub fn validate_stellar_account_at(account: &str, path: &str) -> Result<(), InputValidationError> {
     if account.len() > MAX_FILTER_FIELD_LENGTH {
         return Err(InputValidationError::FieldTooLong {
-            field: "stellar_account",
+            path: path.to_string(),
             max: MAX_FILTER_FIELD_LENGTH,
         });
     }
 
     if !account.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err(InputValidationError::InvalidCharacters {
-            field: "stellar_account",
+            path: path.to_string(),
         });
     }
 
@@ -131,8 +203,14 @@ pub fn validate_stellar_account(account: &str) -> Result<(), InputValidationErro
 /// Rejects values outside `[1, MAX_QUERY_LIMIT]` to prevent both empty
 /// result requests and unbounded page sizes that could exhaust resources.
 pub fn validate_limit(limit: i64) -> Result<(), InputValidationError> {
+    validate_limit_at(limit, "limit")
+}
+
+/// Path-aware variant of [`validate_limit`].
+pub fn validate_limit_at(limit: i64, path: &str) -> Result<(), InputValidationError> {
     if !(1..=MAX_QUERY_LIMIT).contains(&limit) {
         return Err(InputValidationError::LimitExceeded {
+            path: path.to_string(),
             value: limit,
             max: MAX_QUERY_LIMIT,
         });
@@ -225,9 +303,33 @@ mod tests {
             .expect_err("unknown field must be rejected");
         assert!(matches!(
             &err,
-            InputValidationError::UnknownField { field } if field == "unknown_field"
+            InputValidationError::UnknownField { path } if path == "unknown_field"
         ));
         assert!(err.to_string().contains("unknown_field"));
+    }
+
+    #[test]
+    fn test_nested_path_is_reported() {
+        let err = validate_known_fields_at(["amount"], &["status"], "input")
+            .expect_err("unknown field must be rejected");
+        assert_eq!(err.path(), "input.amount");
+        assert!(err.to_string().contains("input.amount"));
+
+        let err = validate_limit_at(0, "input.limit").expect_err("limit must be rejected");
+        assert_eq!(err.path(), "input.limit");
+        assert!(err.to_string().contains("input.limit"));
+
+        let err = validate_status_at("bogus", "filter.status").expect_err("status must be rejected");
+        assert_eq!(err.path(), "filter.status");
+        assert!(err.to_string().contains("filter.status"));
+    }
+
+    #[test]
+    fn test_with_prefix_accumulates_path() {
+        let err = validate_asset_code("USD C")
+            .expect_err("invalid asset code")
+            .with_prefix("filter");
+        assert_eq!(err.path(), "filter.asset_code");
     }
 
     #[test]
@@ -245,5 +347,14 @@ mod tests {
             });
         assert_eq!(code.as_deref(), Some(crate::graphql::error::CODE_VALIDATION));
         assert!(err.message.contains("bogus"));
+        let path = err
+            .extensions
+            .as_ref()
+            .and_then(|e| e.get("path"))
+            .and_then(|v| match v {
+                async_graphql::Value::String(s) => Some(s.clone()),
+                _ => None,
+            });
+        assert_eq!(path.as_deref(), Some("bogus"));
     }
 }

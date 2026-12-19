@@ -364,6 +364,44 @@ Admin endpoints registered in `src/lib.rs` and `src/handlers/admin/`:
 
 There is no `GET /admin/audit/export` endpoint. To read audit records, use the paginated `GET /admin/audit/search`. Only the endpoints documented below have full request and response examples; the others are listed so integrators know they exist.
 
+### `GET /admin/audit/export`
+
+Exports audit records as a paginated envelope. Requires the `Authorization: Bearer <ADMIN_API_KEY>` header.
+
+```bash
+curl "http://localhost:3000/admin/audit/export?limit=50" \
+  -H "Authorization: Bearer <ADMIN_API_KEY>"
+
+# Next page
+curl "http://localhost:3000/admin/audit/export?cursor=<next_cursor>&limit=50" \
+  -H "Authorization: Bearer <ADMIN_API_KEY>"
+```
+
+Query parameters:
+
+| Parameter | Type   | Default | Description                                  |
+|-----------|--------|---------|----------------------------------------------|
+| cursor    | string | —       | Opaque pagination cursor from previous page  |
+| limit     | int    | 50      | Page size (max 100)                          |
+
+Response `200`:
+```json
+{
+  "data": [
+    {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "timestamp": "2026-04-25T12:00:00Z",
+      "actor": "admin",
+      "action": "bulk_status_update",
+      "target": "transaction:550e8400-e29b-41d4-a716-446655440000",
+      "metadata": {}
+    }
+  ],
+  "next_cursor": "eyJ0cyI6...",
+  "has_more": true
+}
+```
+
 ### `PATCH /admin/transactions/bulk-status`
 
 Returns the audit log of administrative actions.
