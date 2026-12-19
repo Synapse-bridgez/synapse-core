@@ -23,15 +23,34 @@ permanent exception.
 | `src/db/query_builder.rs` | A dynamic SQL query builder for admin/reporting filters, with its own security-notice doc comment about string interpolation. | Never declared in `src/db/mod.rs`. Notably, `.github/workflows/rust.yml`'s own comments describe this file as covering "dynamic WHERE clause construction" for pagination unit-test coverage — that comment is stale; this file's tests do not currently run in CI at all because the file isn't part of the crate. |
 | `src/services/lock_examples.rs` | Example call sites (`process_transaction_with_lock`, `long_running_with_lock`, `process_with_helper`) showing how to use `LockManager`. | Never declared in `src/services/mod.rs`. Related to, but not fixed by, this issue's Part E (which wires `LeaderElection` into `lock_registry` — a different mechanism than `LockManager`/`FairLockManager`, which `lock_examples.rs` demonstrates and which also has no live constructor outside its own `#[ignore]`d tests). |
 
-## Keeping this list in sync
+## How to run
 
-`scripts/check-unreachable-modules.sh` treats this file as its allowlist: it
-reads `ALLOWLIST_FILE="docs/known-unreachable-modules.md"` and skips any
-`src/*.rs` file whose path appears verbatim (as `src/<path>`) in this
-document. So the table above must list **exactly** the files the script would
-otherwise flag — no more, no less.
+`scripts/check-unreachable-modules.sh` is the authority for this list. Run it
+from the repository root:
 
-To regenerate the list after fixing or deleting an orphan:
+```bash
+./scripts/check-unreachable-modules.sh
+```
+
+What the script does:
+
+- **Structural check (fails CI).** It walks `src/*.rs` and fails on any file
+  that is not reachable from `src/lib.rs` or `src/main.rs` via a
+  `mod`/`pub mod` declaration chain — i.e. a file that exists on disk but
+  never compiles into the crate.
+- **Allowlist.** The script reads this document as its allowlist
+  (`ALLOWLIST_FILE="docs/known-unreachable-modules.md"`) and skips any
+  `src/*.rs` file whose path appears verbatim (as `src/<path>`) in this file.
+  So the table above must list **exactly** the files the script would
+  otherwise flag — no more, no less.
+- **Heuristic warning (does not fail CI).** The script also warns about
+  top-level `pub mod` declarations that have no external callers. That is a
+  heuristic, not a hard failure: a module can be legitimately public API,
+  used only by tests, or wired in through a re-export the heuristic doesn't
+  follow. Treat the warning as a prompt to check whether the module is
+  actually used, not as proof that it is dead code.
+
+To compare the script's findings against this document:
 
 ```bash
 # 1. Run the check. Any file it reports is either a new orphan (fix or delete

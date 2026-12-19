@@ -301,7 +301,22 @@ class RobustWebSocketClient {
 
 ### Message Errors
 
-Invalid messages are silently ignored. Ensure messages conform to the protocol specification.
+Error frames sent over the socket include both a stable machine-readable `code` and a human-readable `message`:
+
+```json
+{
+  "code": "RATE_LIMITED",
+  "message": "Message limit exceeded"
+}
+```
+
+| Code | Meaning |
+|------|---------|
+| `AUTH_FAILED` | Authentication failed or token is invalid |
+| `RATE_LIMITED` | Client exceeded the message rate limit |
+| `INVALID_PAYLOAD` | Message could not be parsed or failed validation |
+
+Clients should use `code` to distinguish error categories programmatically (e.g. to decide whether to back off or reconnect). The `message` field remains the human-readable text intended for display and for assistive technology to announce. Invalid messages that cannot be associated with a connection are silently ignored; ensure messages conform to the protocol specification.
 
 ## Monitoring
 
