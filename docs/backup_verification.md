@@ -54,6 +54,15 @@ similar remote storage as aspirational rather than current behavior.
 
 The expected checksum is read from the backup's `.meta` file. If that file is missing, unreadable or does not parse, verification returns an error naming the path and the run is counted as `failure` in `backup_verification_total`. It is never treated as verified, and an unreadable checksum is never read as an empty string. The job log line for a failed run includes the full error chain (the path and the underlying I/O error).
 
+## Restoring a backup
+
+`scripts/restore-swap-data.sh` restores a backup dump with `pg_restore` and
+swaps the restored data into place. The script checks the exit status of
+`pg_restore`: if the restore fails, it prints an error and exits non-zero
+without printing the success message. Treat a non-zero exit as a failed
+restore — do not assume the data was restored, and do not proceed with the
+swap. Verify the dump file and its checksum before running the script.
+
 ## Known gap
 
 There is currently no on-demand / manual-trigger path (admin endpoint or CLI
