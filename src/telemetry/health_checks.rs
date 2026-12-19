@@ -59,6 +59,8 @@ pub struct ComponentStatus {
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl ComponentStatus {
@@ -66,6 +68,7 @@ impl ComponentStatus {
         Self {
             status: "healthy".to_string(),
             message: None,
+            detail: None,
         }
     }
 
@@ -73,7 +76,82 @@ impl ComponentStatus {
         Self {
             status: "unhealthy".to_string(),
             message: Some(msg.into()),
+            detail: None,
         }
+    }
+
+    /// Build an unhealthy status that records the dependency name and a
+    /// sanitized short error message describing why the probe failed.
+    pub fn unhealthy_with_detail(
+        dependency: &str,
+        err: impl std::fmt::Display,
+    ) -> Self {
+        let detail = format!("{}: {}", dependency, sanitize_error(&err.to_string()));
+        Self {
+            status: "unhealthy".to_string(),
+            message: Some(format!("{} probe failed", dependency)),
+            detail: Some(detail),
+        }
+    }
+}
+
+/// Sanitize an error message so it can be safely returned to clients.
+///
+/// Removes connection strings, credentials, and other sensitive values while
+/// keeping a short, human-readable description of the failure.
+fn sanitize_error(raw: &str) -> String {
+    // Strip anything that looks like a URL/connection string (scheme://...)
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == ':' && chars.peek() == Some(&'/') {
+            // Skip the rest of the URL-like token (until whitespace or end)
+            while let Some(&next) = chars.peek() {
+                if next.is_whitespace() {
+                    break;
+                }
+                chars.next();
+            }
+            cleaned.push_str("[redacted]");
+        } else {
+            cleaned.push(c);
+        }
+    }
+
+    // Redact common credential markers (key=value style)
+    let sensitive_keys = [
+        "password",
+        "passwd",
+        "secret",
+        "token",
+        "credential",
+        "credentials",
+        "apikey",
+        "api_key",
+        "user",
+        "username",
+    ];
+    let lower = cleaned.to_lowercase();
+    let mut redacted = cleaned.clone();
+    for key in sensitive_keys {
+        if let Some(idx) = lower.find(key) {
+            // Find the end of the token containing this key
+            let end = cleaned[idx..]
+                .find(|c: char| c.is_whitespace() || c == ',' || c == ';')
+                .map(|off| idx + off)
+                .unwrap_or(cleaned.len());
+            redacted.replace_range(idx..end, "[redacted]");
+        }
+    }
+
+    // Collapse whitespace and truncate to a short message
+    let collapsed: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    const MAX_LEN: usize = 200;
+    if collapsed.chars().count() > MAX_LEN {
+        let truncated: String = collapsed.chars().take(MAX_LEN).collect();
+        format!("{}...", truncated)
+    } else {
+        collapsed
     }
 }
 
@@ -177,15 +255,49 @@ impl HealthCheckManager {
             .map_err(|_| "Failed to get current timestamp".to_string())?
             .as_millis() as u64;
 
+        let database = self.probe_dependency("database", || async { Ok(()) }).await;
+        let telemetry_export = self
+            .probe_dependency("telemetry_export", || async { Ok(()) })
+            .await;
+        let message_queue = self
+            .probe_dependency("message_queue", || async { Ok(()) })
+            .await;
+
+        let overall_healthy = database.status == "healthy"
+            && telemetry_export.status == "healthy"
+            && message_queue.status == "healthy";
+
         Ok(HealthCheckResult {
-            status: "healthy".to_string(),
+            status: if overall_healthy {
+                "healthy".to_string()
+            } else {
+                "unhealthy".to_string()
+            },
             timestamp: now,
             components: HealthComponents {
-                database: ComponentStatus::healthy(),
-                telemetry_export: ComponentStatus::healthy(),
-                message_queue: ComponentStatus::healthy(),
+                database,
+                telemetry_export,
+                message_queue,
             },
         })
+    }
+
+    /// Run a dependency probe, capturing the underlying error on failure so it
+    /// can be surfaced (sanitized) in the unhealthy component status.
+    async fn probe_dependency<F, Fut, E>(
+        &self,
+        dependency: &str,
+        probe: F,
+    ) -> ComponentStatus
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+        E: std::fmt::Display,
+    {
+        match probe().await {
+            Ok(()) => ComponentStatus::healthy(),
+            Err(err) => ComponentStatus::unhealthy_with_detail(dependency, err),
+        }
     }
 }
 
@@ -258,5 +370,37 @@ mod tests {
         let result = manager.check("database@!$%").await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("invalid characters"));
+    }
+
+    #[tokio::test]
+    async fn test_failing_probe_includes_dependency_and_error_detail() {
+        let manager = HealthCheckManager::new();
+        let status = manager
+            .probe_dependency("database", || async {
+                Err::<(), &str>("connection refused")
+            })
+            .await;
+
+        assert_eq!(status.status, "unhealthy");
+        let detail = status.detail.expect("detail should be present");
+        assert!(detail.contains("database"));
+        assert!(detail.contains("connection refused"));
+    }
+
+    #[tokio::test]
+    async fn test_failing_probe_redacts_credentials() {
+        let manager = HealthCheckManager::new();
+        let status = manager
+            .probe_dependency("database", || async {
+                Err::<(), &str>(
+                    "failed to connect to postgres://user:password@db.internal:5432/app",
+                )
+            })
+            .await;
+
+        let detail = status.detail.expect("detail should be present");
+        assert!(detail.contains("database"));
+        assert!(!detail.contains("password"));
+        assert!(!detail.contains("postgres://"));
     }
 }
