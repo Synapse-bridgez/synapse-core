@@ -55,6 +55,8 @@ CacheConfig {
     status_counts_ttl: 300,    // 5 minutes
     daily_totals_ttl: 3600,    // 1 hour
     asset_stats_ttl: 600,      // 10 minutes
+    memory_cache_size: 1000,   // max entries in the in-memory LRU cache
+    memory_cache_ttl: 30,      // seconds; in-memory entry expiry
 }
 ```
 
@@ -62,9 +64,26 @@ Customize by modifying `CacheConfig::default()` in `src/services/query_cache.rs`
 
 ### Environment Variables
 
+| Variable | Default | Read by | Purpose |
+|----------|---------|---------|---------|
+| `REDIS_URL` | `redis://localhost:6379` | Redis client setup | Redis connection string |
+| `REDIS_POOL_SIZE` | `16` | Redis pool setup | Maximum pooled Redis connections |
+| `REDIS_POOL_TIMEOUT_SECS` | `5` | Redis pool setup | Timeout (seconds) waiting for a pooled connection |
+| `MEMORY_CACHE_SIZE` | `1000` | `QueryCache` | Capacity of the in-memory `LruCache<String, CacheEntry>` |
+| `MEMORY_CACHE_TTL_SECS` | `30` | `QueryCache` | Per-entry `expires_at` for in-memory entries (seconds) |
+
 ```bash
 REDIS_URL=redis://localhost:6379
+REDIS_POOL_SIZE=16
+REDIS_POOL_TIMEOUT_SECS=5
+MEMORY_CACHE_SIZE=1000
+MEMORY_CACHE_TTL_SECS=30
 ```
+
+`MEMORY_CACHE_SIZE` and `MEMORY_CACHE_TTL_SECS` are read when the `QueryCache`
+is constructed and populate `CacheConfig::memory_cache_size` and
+`CacheConfig::memory_cache_ttl` respectively.
+=======
 
 ## Usage
 
@@ -237,13 +256,48 @@ Monitor via `/cache/metrics` endpoint. Low hit rates may indicate:
 
 ### Memory Usage
 
-Redis memory usage scales with:
-- Number of unique query patterns
-- Number of tenants
-- Size of result sets
-- TTL configuration
+`QueryCache` keeps two tiers of cached results:
+
+1. **In-memory LRU cache** — an `LruCache<String, CacheEntry>` bounded by
+   `MEMORY_CACHE_SIZE` (env `MEMORY_CACHE_SIZE`, default `1000`). Each entry
+   stores the cached value plus an `expires_at` timestamp derived from
+   `MEMORY_CACHE_TTL_SECS` (env `MEMORY_CACHE_TTL_SECS`, default `30` seconds).
+   Memory here is bounded by the entry count, not by TTL.
+2. **Redis** — entries are written with the per-query TTLs from `CacheConfig`
+   (`status_counts_ttl`, `daily_totals_ttl`, `asset_stats_ttl`). Redis memory
+   scales with the number of unique query patterns, the number of tenants, the
+   size of result sets, and those TTLs.
 
 Typical memory per cached query: **1-10 KB**
+
+### Eviction
+
+There is no fixed-size LRU eviction policy applied to Redis, and no
+`maxmemory`-style configuration key is read by the cache. Eviction works as
+follows:
+
+- **On write (capacity eviction):** when a new entry is inserted into the
+  in-memory `LruCache` and the cache is already at `MEMORY_CACHE_SIZE`, the
+  least-recently-used entry is evicted to make room. This happens synchronously
+  on the write path.
+- **On read (expiry eviction):** `QueryCache::get` checks each entry's
+  `expires_at`. An expired entry is treated as a cache miss and evicted from the
+  in-memory cache rather than being returned.
+- **Redis entries** are not evicted by the cache itself; they expire according
+  to the TTL passed to Redis on `set`.
+
+#### Cost of eviction on write
+
+Eviction is not free. Because the in-memory cache is an `LruCache`, inserting a
+new entry at capacity requires the cache to scan/touch its internal ordering to
+identify and remove the least-recently-used entry before the insert can
+complete. That work happens inline on the write path, so a write that triggers
+eviction is measurably more expensive than one that does not. Operators should
+size `MEMORY_CACHE_SIZE` with this in mind: a very small cache causes frequent
+evictions (and therefore frequent scans) on every write, while a very large
+cache increases per-process memory and lengthens the scan. The default of
+`1000` is a reasonable starting point; tune it against observed write latency
+rather than assuming a fixed-size LRU policy that the cache does not implement.
 
 ### Invalidation Overhead
 
@@ -276,6 +330,8 @@ Failed invalidations are logged but don't block the write operation.
 1. Check TTL configuration - may be too short
 2. Verify cache warming is running on startup
 3. Check for high write volume causing frequent invalidations
+4. Check `MEMORY_CACHE_SIZE` and `MEMORY_CACHE_TTL_SECS` - a small in-memory
+   cache or short in-memory TTL causes frequent evictions and misses
 
 ### Stale Data
 

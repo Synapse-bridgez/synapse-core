@@ -12,10 +12,12 @@ The feature flags system allows toggling functionality at runtime without redepl
    - `feature_flag_audit_logs` — append-only history of flag changes
 
 2. **FeatureFlagService** (`src/services/feature_flags.rs`)
-   - Holds a `sqlx::PgPool`; every check reads the database directly
-   - No in-memory cache and no background refresh — each call is one query
-   - Cheap enough for request paths, but not free: prefer checking a flag once
-     per request and reusing the result
+   - Holds a `sqlx::PgPool` plus an in-process snapshot cache
+     (`Arc<RwLock<HashMap<String, FlagSnapshotEntry>>>`)
+   - Flag checks are served from the snapshot, not from a per-call query
+   - The snapshot is refreshed from the database every `FLAG_REFRESH_INTERVAL`
+     (currently 30s) and eagerly after writes made through the service
+   - See [Read path and caching](#read-path-and-caching) for details
 
 3. **Admin handlers** (`src/handlers/admin/mod.rs`)
    - `get_flags` — list flags (`GET /admin/flags`)
@@ -41,6 +43,39 @@ All functions are methods on `FeatureFlagService`, available as
 
 `hash_key_flag` is a private helper used by `is_enabled_for_key`; it is not part
 of the public API.
+
+### Read path and caching
+
+Flag reads do **not** issue a database query per check. `FeatureFlagService`
+keeps an in-memory snapshot of all flag definitions in an
+`Arc<RwLock<HashMap<String, FlagSnapshotEntry>>>`, and
+`is_enabled`, `is_enabled_ignoring_rollout` and `is_enabled_for_key` answer
+from that snapshot. `get_all_flags` / `get_all` are likewise served from the
+snapshot.
+
+The snapshot is populated and refreshed from the `feature_flags` table:
+
+- **Periodic refresh** — a background task reloads the snapshot every
+  `FLAG_REFRESH_INTERVAL` (currently 30s). This interval is the staleness
+  window for changes that bypass the service.
+- **Eager invalidation on writes** — `update()` and
+  `update_rollout_percentage()` call `self.refresh()` after the `UPDATE` and
+  the audit-row insert, so a change made through the admin API is visible to
+  all callers immediately.
+- **Manual refresh** — `POST /admin/flags/refresh` (the `refresh_flags`
+  handler) forces an immediate reload of the snapshot.
+
+What a caller can expect after a flag is updated:
+
+| How the flag was changed | When the new value is visible |
+| --- | --- |
+| `update()` / `update_rollout_percentage()` (admin API) | Immediately — the write path calls `refresh()` |
+| `POST /admin/flags/refresh` | Immediately after the request completes |
+| Direct SQL against `feature_flags` | Within `FLAG_REFRESH_INTERVAL` (currently 30s) |
+
+If the snapshot cannot be loaded (e.g. the database is unavailable during a
+refresh), the previous snapshot is retained and checks continue to be served
+from it; a refresh failure is logged rather than surfaced to callers.
 
 ### Rollout semantics
 
@@ -147,16 +182,24 @@ timestamp }`.
 
 ## Cache Behavior
 
-- There is no cache: every check issues a `SELECT` against `feature_flags`
-- `update` / `update_rollout_percentage` take effect immediately for all callers
-- If the database is unavailable, checks return `Err(sqlx::Error)` — callers
-  decide whether to fail open or closed
+- Reads are served from the in-memory snapshot (see
+  [Read path and caching](#read-path-and-caching)); no `SELECT` is issued per
+  check
+- `update` / `update_rollout_percentage` call `self.refresh()` and take effect
+  immediately for all callers
+- Changes made directly in the database become visible within
+  `FLAG_REFRESH_INTERVAL` (currently 30s) — this is the staleness window
+- `POST /admin/flags/refresh` forces an immediate reload
+- If the database is unavailable, the last successfully loaded snapshot keeps
+  serving reads; a failed refresh is logged
 
 ## Performance
 
-- One indexed primary-key lookup per check
-- No background refresh task and no in-memory state to keep consistent
-- Batch repeated checks for the same flag within a request
+- Flag checks are an in-memory read guarded by an `RwLock` — no per-check query
+- One background refresh task reloads the whole flag table every
+  `FLAG_REFRESH_INTERVAL` (currently 30s)
+- Repeated checks for the same flag within a request are cheap, but caching the
+  result in a local variable is still preferred for readability
 
 ## Security Considerations
 
