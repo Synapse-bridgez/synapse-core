@@ -252,12 +252,14 @@ impl ReconnectionManager {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, ExportFailure>>,
     {
+        let mut attempts: u32 = 0;
         loop {
             if self.is_circuit_open() {
                 return Err(ExportFailure::Transport(
                     "telemetry circuit breaker is open".to_string(),
                 ));
             }
+            attempts += 1;
             match attempt().await {
                 Ok(value) => {
                     self.record_success();
@@ -267,6 +269,12 @@ impl ReconnectionManager {
                 Err(e) => {
                     self.record_failure();
                     if self.is_circuit_open() {
+                        tracing::error!(
+                            attempts = attempts,
+                            max_attempts = self.config.max_failures,
+                            last_error = %e,
+                            "Telemetry reconnection gave up after exhausting retries"
+                        );
                         return Err(e);
                     }
                     tokio::time::sleep(self.next_backoff()).await;
@@ -557,5 +565,60 @@ mod tests {
         let a = ReconnectionManager::new();
         let b = ReconnectionManager::default();
         assert_eq!(a.failure_count(), b.failure_count());
+    }
+
+    #[tokio::test]
+    async fn test_run_with_retry_logs_attempt_count_on_exhaustion() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer = CaptureWriter(buffer.clone());
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_max_level(tracing::Level::ERROR)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let config = ReconnectionConfig {
+            max_failures: 2,
+            initial_backoff: Duration::from_millis(1),
+            max_backoff: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let mut manager = ReconnectionManager::with_config(config);
+
+        let result = manager
+            .run_with_retry(|| async {
+                Err::<(), ExportFailure>(ExportFailure::Transport("boom".to_string()))
+            })
+            .await;
+        assert!(result.is_err());
+
+        let logs = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("attempts=2"),
+            "expected attempt count in log, got: {logs}"
+        );
+        assert!(
+            logs.contains("max_attempts=2"),
+            "expected max attempts in log, got: {logs}"
+        );
+        assert!(
+            logs.contains("boom"),
+            "expected last error in log, got: {logs}"
+        );
     }
 }

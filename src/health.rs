@@ -62,8 +62,76 @@ pub enum DependencyStatus {
         status: String,
         severity: DependencySeverity,
         error: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
 }
+
+impl DependencyStatus {
+    /// Build an unhealthy status with a sanitized `detail` string that names the
+    /// dependency and carries a short error message without leaking connection
+    /// strings or credentials.
+    pub fn unhealthy(
+        dependency: &str,
+        severity: DependencySeverity,
+        error: impl Into<String>,
+    ) -> Self {
+        let error = error.into();
+        let detail = format!("{}: {}", dependency, sanitize_error(&error));
+        DependencyStatus::Unhealthy {
+            status: "unhealthy".to_string(),
+            severity,
+            error,
+            detail: Some(detail),
+        }
+    }
+}
+
+/// Strip credentials and connection strings from an error message so it is
+/// safe to expose in a health response body.
+fn sanitize_error(error: &str) -> String {
+    let mut message = error.to_string();
+
+    // Redact anything that looks like a URL with embedded credentials.
+    if let Some(start) = message.find("://") {
+        let scheme_start = message[..start]
+            .rfind(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let end = message[start + 3..]
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .map(|i| start + 3 + i)
+            .unwrap_or(message.len());
+        message.replace_range(scheme_start..end, "<redacted>");
+    }
+
+    // Redact common credential key/value patterns.
+    for key in ["password", "passwd", "secret", "token", "apikey", "api_key"] {
+        let lower = message.to_lowercase();
+        if let Some(idx) = lower.find(key) {
+            let after = idx + key.len();
+            let rest = &message[after..];
+            if let Some(eq) = rest.find('=') {
+                let value_start = after + eq + 1;
+                let value_end = message[value_start..]
+                    .find(|c: char| c.is_whitespace() || c == '&' || c == ';' || c == ',')
+                    .map(|i| value_start + i)
+                    .unwrap_or(message.len());
+                message.replace_range(value_start..value_end, "<redacted>");
+            }
+        }
+    }
+
+    // Keep the detail short.
+    const MAX_LEN: usize = 200;
+    if message.len() > MAX_LEN {
+        message.truncate(MAX_LEN);
+        message.push_str("...");
+    }
+
+    message
+}
+=======
 
 /// Health of a single component (for example the database) in the shape every
 /// probe endpoint should use: a `status` string and, when the check was timed,
@@ -123,11 +191,11 @@ impl DependencyChecker for PostgresChecker {
                 severity: DependencySeverity::Critical,
                 latency_ms: start.elapsed().as_millis() as u64,
             },
-            Err(e) => DependencyStatus::Unhealthy {
-                status: "unhealthy".to_string(),
-                severity: DependencySeverity::Critical,
-                error: e.to_string(),
-            },
+            Err(e) => DependencyStatus::unhealthy(
+                "postgres",
+                DependencySeverity::Critical,
+                e.to_string(),
+            ),
         }
     }
 }
@@ -161,11 +229,11 @@ impl DependencyChecker for RedisChecker {
         // If circuit is open, report immediately without connecting
         if let Some(ref state) = self.circuit_state {
             if state == "open" {
-                return DependencyStatus::Unhealthy {
-                    status: "unhealthy".to_string(),
-                    severity: DependencySeverity::NonCritical,
-                    error: "Redis circuit breaker is open".to_string(),
-                };
+                return DependencyStatus::unhealthy(
+                    "redis",
+                    DependencySeverity::NonCritical,
+                    "Redis circuit breaker is open",
+                );
             }
         }
 
@@ -178,24 +246,24 @@ impl DependencyChecker for RedisChecker {
                             severity: DependencySeverity::NonCritical,
                             latency_ms: start.elapsed().as_millis() as u64,
                         },
-                        Err(e) => DependencyStatus::Unhealthy {
-                            status: "unhealthy".to_string(),
-                            severity: DependencySeverity::NonCritical,
-                            error: e.to_string(),
-                        },
+                        Err(e) => DependencyStatus::unhealthy(
+                            "redis",
+                            DependencySeverity::NonCritical,
+                            e.to_string(),
+                        ),
                     }
                 }
-                Err(e) => DependencyStatus::Unhealthy {
-                    status: "unhealthy".to_string(),
-                    severity: DependencySeverity::NonCritical,
-                    error: e.to_string(),
-                },
+                Err(e) => DependencyStatus::unhealthy(
+                    "redis",
+                    DependencySeverity::NonCritical,
+                    e.to_string(),
+                ),
             },
-            Err(e) => DependencyStatus::Unhealthy {
-                status: "unhealthy".to_string(),
-                severity: DependencySeverity::NonCritical,
-                error: e.to_string(),
-            },
+            Err(e) => DependencyStatus::unhealthy(
+                "redis",
+                DependencySeverity::NonCritical,
+                e.to_string(),
+            ),
         }
     }
 }
@@ -223,11 +291,11 @@ impl DependencyChecker for HorizonChecker {
                     latency_ms: start.elapsed().as_millis() as u64,
                 }
             }
-            Err(e) => DependencyStatus::Unhealthy {
-                status: "unhealthy".to_string(),
-                severity: DependencySeverity::NonCritical,
-                error: e.to_string(),
-            },
+            Err(e) => DependencyStatus::unhealthy(
+                "horizon",
+                DependencySeverity::NonCritical,
+                e.to_string(),
+            ),
         }
     }
 }
@@ -293,28 +361,22 @@ pub async fn check_health(
 
     dependencies.insert(
         "postgres".to_string(),
-        postgres_result.unwrap_or_else(|_| DependencyStatus::Unhealthy {
-            status: "unhealthy".to_string(),
-            severity: DependencySeverity::Critical,
-            error: "timeout".to_string(),
+        postgres_result.unwrap_or_else(|_| {
+            DependencyStatus::unhealthy("postgres", DependencySeverity::Critical, "timeout")
         }),
     );
 
     dependencies.insert(
         "redis".to_string(),
-        redis_result.unwrap_or_else(|_| DependencyStatus::Unhealthy {
-            status: "unhealthy".to_string(),
-            severity: DependencySeverity::NonCritical,
-            error: "timeout".to_string(),
+        redis_result.unwrap_or_else(|_| {
+            DependencyStatus::unhealthy("redis", DependencySeverity::NonCritical, "timeout")
         }),
     );
 
     dependencies.insert(
         "horizon".to_string(),
-        horizon_result.unwrap_or_else(|_| DependencyStatus::Unhealthy {
-            status: "unhealthy".to_string(),
-            severity: DependencySeverity::NonCritical,
-            error: "timeout".to_string(),
+        horizon_result.unwrap_or_else(|_| {
+            DependencyStatus::unhealthy("horizon", DependencySeverity::NonCritical, "timeout")
         }),
     );
 
