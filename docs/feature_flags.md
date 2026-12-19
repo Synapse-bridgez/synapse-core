@@ -12,14 +12,20 @@ The feature flags system allows toggling functionality at runtime without redepl
    - `feature_flag_audit_logs` — append-only history of flag changes
 
 2. **FeatureFlagService** (`src/services/feature_flags.rs`)
-   - Holds a `sqlx::PgPool`; every check reads the database directly
-   - No in-memory cache and no background refresh — each call is one query
-   - Cheap enough for request paths, but not free: prefer checking a flag once
-     per request and reusing the result
+   - Holds a `sqlx::PgPool` plus an in-memory snapshot cache of all flags
+   - The snapshot is refreshed every `FLAG_REFRESH_INTERVAL` (30s) and eagerly
+     on writes (`update`, `update_rollout_percentage`), so checks are served
+     from memory instead of issuing a query per request
+   - Prefer checking a flag once per request and reusing the result
 
 3. **Admin handlers** (`src/handlers/admin/mod.rs`)
    - `get_flags` — list flags (`GET /admin/flags`)
    - `update_flag` — toggle a flag (`PUT /admin/flags/:name`, body `{"enabled": bool}`)
+
+4. **Example handlers** (`src/handlers/feature_flag_examples.rs`)
+   - Demonstrate flag checks and go through the cached lookup path exposed by
+     `FeatureFlagService`, so repeated requests for the same flag do not hit
+     the database
 
 ## API
 
@@ -147,15 +153,17 @@ timestamp }`.
 
 ## Cache Behavior
 
-- There is no cache: every check issues a `SELECT` against `feature_flags`
+- Checks are served from an in-memory snapshot of `feature_flags`, refreshed
+  every `FLAG_REFRESH_INTERVAL` (30s) and eagerly on writes
 - `update` / `update_rollout_percentage` take effect immediately for all callers
 - If the database is unavailable, checks return `Err(sqlx::Error)` — callers
   decide whether to fail open or closed
 
 ## Performance
 
-- One indexed primary-key lookup per check
-- No background refresh task and no in-memory state to keep consistent
+- Checks are served from the in-memory snapshot; no query per request
+- The snapshot is refreshed on the `FLAG_REFRESH_INTERVAL` (30s) schedule and
+  eagerly on writes
 - Batch repeated checks for the same flag within a request
 
 ## Security Considerations

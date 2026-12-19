@@ -29,6 +29,9 @@ pub enum InputValidationError {
 
     #[error("Additional properties are not allowed (\"{field}\" was unexpected)")]
     UnknownField { field: String },
+
+    #[error("Field '{field}' is required and cannot be null")]
+    RequiredFieldNull { field: &'static str },
 }
 
 impl InputValidationError {
@@ -58,6 +61,31 @@ where
     }
 
     Ok(())
+}
+
+/// Checks whether an input field was supplied, distinguishing an absent field
+/// (`None`) from an explicitly supplied `null` (`Some(Value::Null)`).
+///
+/// Returns `Ok(())` when the field is absent, when it is present with a
+/// non-null value, or when it is present with an explicit `null` and the
+/// field is declared nullable. An explicit `null` for a required (non-nullable)
+/// field is rejected with [`InputValidationError::RequiredFieldNull`].
+pub fn validate_field_presence(
+    field: &'static str,
+    value: Option<&async_graphql::Value>,
+    nullable: bool,
+) -> Result<(), InputValidationError> {
+    match value {
+        None => Ok(()),
+        Some(async_graphql::Value::Null) => {
+            if nullable {
+                Ok(())
+            } else {
+                Err(InputValidationError::RequiredFieldNull { field })
+            }
+        }
+        Some(_) => Ok(()),
+    }
 }
 
 /// Validates a `status` filter field.
@@ -228,6 +256,29 @@ mod tests {
             InputValidationError::UnknownField { field } if field == "unknown_field"
         ));
         assert!(err.to_string().contains("unknown_field"));
+    }
+
+    #[test]
+    fn test_explicit_null_accepted_for_optional_field() {
+        let value = async_graphql::Value::Null;
+        assert!(validate_field_presence("asset_code", Some(&value), true).is_ok());
+    }
+
+    #[test]
+    fn test_explicit_null_rejected_for_required_field() {
+        let value = async_graphql::Value::Null;
+        let err = validate_field_presence("asset_code", Some(&value), false)
+            .expect_err("explicit null for a required field must be rejected");
+        assert!(matches!(
+            &err,
+            InputValidationError::RequiredFieldNull { field } if *field == "asset_code"
+        ));
+        assert!(err.to_string().contains("asset_code"));
+    }
+
+    #[test]
+    fn test_absent_field_is_not_treated_as_null() {
+        assert!(validate_field_presence("asset_code", None, false).is_ok());
     }
 
     #[test]
