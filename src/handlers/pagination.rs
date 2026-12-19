@@ -4,6 +4,8 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+use crate::graphql::pagination::offset::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE};
+
 /// Query parameters for paginated endpoints.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct PaginationQuery {
@@ -20,7 +22,7 @@ fn default_page() -> u32 {
 }
 
 fn default_page_size() -> u32 {
-    20
+    DEFAULT_PAGE_SIZE
 }
 
 /// Configuration for API pagination.
@@ -35,8 +37,8 @@ pub struct ApiPaginationConfig {
 impl Default for ApiPaginationConfig {
     fn default() -> Self {
         Self {
-            default_page_size: 20,
-            max_page_size: 100,
+            default_page_size: DEFAULT_PAGE_SIZE,
+            max_page_size: MAX_PAGE_SIZE,
         }
     }
 }
@@ -318,5 +320,40 @@ mod tests {
         assert_eq!(response.total, 100);
         assert_eq!(response.page, 1);
         assert_eq!(response.page_size, 20);
+    }
+
+    #[test]
+    fn test_default_page_size_matches_shared_constants() {
+        let config = ApiPaginationConfig::default();
+        assert_eq!(config.default_page_size, DEFAULT_PAGE_SIZE);
+        assert_eq!(config.max_page_size, MAX_PAGE_SIZE);
+        assert_eq!(default_page_size(), DEFAULT_PAGE_SIZE);
+    }
+
+    #[test]
+    fn test_rest_default_limit_matches_graphql_default() {
+        let query: PaginationQuery = serde_json::from_str("{}").unwrap();
+        assert_eq!(query.page_size, DEFAULT_PAGE_SIZE);
+
+        let limit_query: LimitOffsetQuery = serde_json::from_str("{}").unwrap();
+        assert_eq!(limit_query.limit, DEFAULT_PAGE_SIZE);
+
+        let config = ApiPaginationConfig::default();
+        let helper = PaginationHelper::from_query(&query, &config).unwrap();
+        assert_eq!(helper.limit(), DEFAULT_PAGE_SIZE);
+    }
+
+    #[test]
+    fn test_explicit_limit_is_honoured() {
+        let query: PaginationQuery = serde_json::from_str(r#"{"page":1,"page_size":7}"#).unwrap();
+        assert_eq!(query.page_size, 7);
+
+        let config = ApiPaginationConfig::default();
+        let helper = PaginationHelper::from_query(&query, &config).unwrap();
+        assert_eq!(helper.limit(), 7);
+
+        let limit_query: LimitOffsetQuery = serde_json::from_str(r#"{"limit":7}"#).unwrap();
+        assert_eq!(limit_query.limit, 7);
+        assert!(validate_limit_offset(&limit_query, &config).is_ok());
     }
 }

@@ -7,6 +7,7 @@ use axum::{
 };
 use std::net::SocketAddr;
 
+use crate::auth::error::AuthError;
 use crate::auth::rate_limiting::{ADMIN_AUTH_RATE_LIMITER, TENANT_AUTH_RATE_LIMITER};
 use crate::secrets::SecretsStore;
 
@@ -36,8 +37,9 @@ pub async fn api_key_auth(req: Request<Body>, next: Next<Body>) -> Result<Respon
     let key = match api_key {
         Some(k) if !k.is_empty() => k,
         _ => {
-            tracing::warn!(source_ip = %source_ip, "API key authentication failed: missing X-API-Key header");
-            return rate_limited_unauthorized(&source_ip, "api_key_auth").await;
+            let err = AuthError::MissingApiKey;
+            tracing::warn!(source_ip = %source_ip, error = %err, "API key authentication failed: missing X-API-Key header");
+            return rate_limited_unauthorized(&source_ip, "api_key_auth", err).await;
         }
     };
 
@@ -47,41 +49,48 @@ pub async fn api_key_auth(req: Request<Body>, next: Next<Body>) -> Result<Respon
     let pool = match pool {
         Some(p) => p,
         None => {
-            tracing::error!("api_key_auth: PgPool extension not found");
-            return Err(StatusCode::INTERNAL_SERVER_ERROR);
+            let err = AuthError::InternalError("PgPool extension not found".to_string());
+            tracing::error!(error = %err, "api_key_auth: PgPool extension not found");
+            return Err(err.status_code());
         }
     };
 
     match crate::db::queries::lookup_api_key(&pool, &key).await {
         Ok(Some(_tenant_id)) => Ok(next.run(req).await),
         Ok(None) => {
-            tracing::warn!(source_ip = %source_ip, "API key authentication failed: invalid key");
-            rate_limited_unauthorized(&source_ip, "api_key_auth").await
+            let err = AuthError::InvalidApiKey;
+            tracing::warn!(source_ip = %source_ip, error = %err, "API key authentication failed: invalid key");
+            rate_limited_unauthorized(&source_ip, "api_key_auth", err).await
         }
         Err(e) => {
-            tracing::error!(source_ip = %source_ip, error = %e, "API key lookup error");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
+            let err = AuthError::InternalError(e.to_string());
+            tracing::error!(source_ip = %source_ip, error = %err, "API key lookup error");
+            Err(err.status_code())
         }
     }
 }
 
 /// Checks the shared tenant-auth brute-force budget and returns the
-/// appropriate rejection: 429 if the budget is exhausted, 401 otherwise.
+/// appropriate rejection: 429 if the budget is exhausted, otherwise the
+/// status code for the underlying auth failure.
 async fn rate_limited_unauthorized(
     source_ip: &str,
     middleware: &str,
+    auth_error: AuthError,
 ) -> Result<Response, StatusCode> {
     if let Err(e) = TENANT_AUTH_RATE_LIMITER.check_auth_rate_limit(&format!("ip:{source_ip}")) {
+        let err = AuthError::RateLimitExceeded;
         tracing::warn!(
             counter.api_key_auth_lockout_triggered_total = 1u64,
             source_ip = %source_ip,
             middleware,
             error = %e,
+            auth_error = %err,
             "rate limit exceeded"
         );
-        return Err(StatusCode::TOO_MANY_REQUESTS);
+        return Err(err.status_code());
     }
-    Err(StatusCode::UNAUTHORIZED)
+    Err(auth_error.status_code())
 }
 
 /// Admin auth middleware that accepts all currently-valid API keys (supports secret rotation).
@@ -126,11 +135,11 @@ pub async fn admin_auth(req: Request<Body>, next: Next<Body>) -> Result<Response
         );
 
         if !shadow_mode {
-            return Err(StatusCode::TOO_MANY_REQUESTS);
+            return Err(AuthError::RateLimitExceeded.status_code());
         }
     }
 
-    Err(StatusCode::UNAUTHORIZED)
+    Err(AuthError::InvalidAdminKey.status_code())
 }
 
 async fn is_valid_admin_request(req: &Request<Body>) -> bool {
