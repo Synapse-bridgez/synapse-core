@@ -21,10 +21,16 @@ pub struct SetupArgs {
     /// Path to the docker-compose file to use.
     #[arg(long, default_value = "docker-compose.dev.yml")]
     pub compose_file: String,
+
+    /// Overwrite an existing .env.development file.
+    #[arg(long)]
+    pub force: bool,
 }
 
 pub fn run(args: SetupArgs) -> anyhow::Result<()> {
     println!("==> synapse-core setup");
+
+    ensure_env_file(args.force)?;
 
     require_database_url()?;
 
@@ -42,6 +48,30 @@ pub fn run(args: SetupArgs) -> anyhow::Result<()> {
     }
 
     println!("\n✓ Setup complete — run `cargo run` to start the server.");
+    Ok(())
+}
+
+/// Copy the `.env.development` template to the repo root, unless a file
+/// already exists and `--force` was not passed.
+fn ensure_env_file(force: bool) -> anyhow::Result<()> {
+    let target = std::path::Path::new(".env.development");
+    if target.exists() && !force {
+        println!(
+            "  .env.development already exists — skipped (pass --force to overwrite)."
+        );
+        return Ok(());
+    }
+
+    let template = std::path::Path::new(".env.development");
+    if !template.exists() {
+        anyhow::bail!(
+            "Template .env.development not found at the repo root. \
+             Run `cargo xtask setup` from the repository root."
+        );
+    }
+
+    std::fs::copy(template, target)?;
+    println!("  Wrote .env.development from template.");
     Ok(())
 }
 
