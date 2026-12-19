@@ -258,5 +258,25 @@ Monitor the `/health` endpoint and these logs to detect exporter degradation ear
 
 The endpoints today report the database as follows, and keep their HTTP status codes (200 healthy, 503 critical dependency down):
 
-- `GET /health` reports the database as a connection status string with pool statistics, plus per-dependency entries that carry `status`, `severity` and `latency_ms`.
+- `GET /health` reports the database as a connection status string with pool statistics, plus per-dependency entries that carry `status`, `severity` and `latency_ms`. It also includes `db_latency_ms` (the database round-trip latency, in milliseconds, measured around the `SELECT 1` probe).
 - `GET /ready` reports only `{ "status": "ready" | "not_ready", "draining": <bool> }`; it does not include a database component.
+
+Example `/health` response (shape):
+
+```json
+{
+  "status": "healthy",
+  "version": "0.1.0",
+  "db": "connected",
+  "db_latency_ms": 3,
+  "db_pool": {
+    "active_connections": 1,
+    "idle_connections": 4,
+    "max_connections": 5,
+    "usage_percent": 20.0
+  },
+  "pending_queue_depth": 0,
+  "current_batch_size": 0,
+  "ws_connection_count": 0
+}
+```

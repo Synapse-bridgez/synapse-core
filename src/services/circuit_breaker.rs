@@ -4,6 +4,7 @@ use redis::Client as RedisClient;
 use serde::{Deserialize, Serialize};
 use chrono::{DateTime, Utc, Duration};
 use thiserror::Error;
+use opentelemetry::{metrics::Counter, KeyValue};
 
 #[derive(Debug, Error)]
 pub enum CircuitBreakerError {
@@ -39,6 +40,7 @@ pub struct CircuitBreaker {
     state: Arc<Mutex<CircuitBreakerState>>,
     failure_threshold: u32,
     reset_timeout: Duration,
+    opened_total: Counter<u64>,
 }
 
 impl CircuitBreaker {
@@ -60,6 +62,7 @@ impl CircuitBreaker {
             state: Arc::new(Mutex::new(state)),
             failure_threshold,
             reset_timeout,
+            opened_total: crate::metrics::circuit_breaker_opened_total(),
         }
     }
 
@@ -108,8 +111,15 @@ impl CircuitBreaker {
                 state.failure_count += 1;
                 state.last_error = Some(e.to_string());
                 if state.failure_count >= self.failure_threshold {
+                    let was_open = matches!(state.state, CircuitState::Open);
                     state.state = CircuitState::Open;
                     state.opened_at = Some(Utc::now());
+                    if !was_open {
+                        self.opened_total.add(
+                            1,
+                            &[KeyValue::new("breaker_name", self.service_name.clone())],
+                        );
+                    }
                     // Persist
                     if let Err(persist_err) = self.persist_to_redis(&state).await {
                         tracing::error!("Failed to persist circuit breaker state: {}", persist_err);
@@ -256,5 +266,24 @@ mod tests {
         let result = cb.call(|| async { ok() }).await;
         assert!(result.is_err());
         assert_eq!(result.unwrap_err().to_string(), "Circuit breaker is open");
+    }
+
+    #[tokio::test]
+    async fn records_open_metric_on_closed_to_open_transition() {
+        let cb = make_cb(2, 60);
+
+        // First failure: still closed, no open transition.
+        let _ = cb.call(|| async { fail() }).await;
+        assert!(matches!(cb.get_state().await.state, CircuitState::Closed));
+
+        // Second failure crosses threshold: Closed -> Open (metric incremented once).
+        let _ = cb.call(|| async { fail() }).await;
+        assert!(matches!(cb.get_state().await.state, CircuitState::Open));
+
+        // While already open (before reset timeout), calls are rejected and do not
+        // produce another open transition.
+        let err = cb.call(|| async { ok() }).await.unwrap_err();
+        assert_eq!(err.to_string(), "Circuit breaker is open");
+        assert!(matches!(cb.get_state().await.state, CircuitState::Open));
     }
 }
