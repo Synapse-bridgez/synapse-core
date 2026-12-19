@@ -173,6 +173,44 @@ pub fn validate_offset(offset: Option<i64>) -> Result<usize, String> {
     Ok(offset as usize)
 }
 
+/// Validates that a payload contains no fields outside the expected schema.
+///
+/// # Arguments
+/// * `payload` - The input payload to check
+/// * `allowed_fields` - The set of field names permitted by the schema
+///
+/// # Returns
+/// * `Ok(())` if every field in the payload is allowed
+/// * `Err(String)` naming the first unknown field encountered
+pub fn validate_known_fields(
+    payload: &serde_json::Value,
+    allowed_fields: &[&str],
+) -> Result<(), String> {
+    let object = match payload.as_object() {
+        Some(object) => object,
+        None => return Ok(()),
+    };
+
+    for field in object.keys() {
+        if !allowed_fields.contains(&field.as_str()) {
+            return Err(format!("Unknown field '{}' is not allowed", field));
+        }
+    }
+
+    Ok(())
+}
+
+/// Formats an unknown-field validation failure as a structured GraphQL error.
+///
+/// # Arguments
+/// * `field_name` - The offending field name
+///
+/// # Returns
+/// A `VALIDATION_ERROR` message that names the offending field
+pub fn unknown_field_error(field_name: &str) -> String {
+    format!("VALIDATION_ERROR: Unknown field '{}' is not allowed", field_name)
+}
+
 /// Sanitizes a string input by removing potentially dangerous characters.
 ///
 /// # Arguments
@@ -289,5 +327,25 @@ mod tests {
         let input = "test@string#with$special%chars";
         let sanitized = sanitize_string(input);
         assert_eq!(sanitized, "teststringwithspecialchars");
+    }
+
+    #[test]
+    fn test_validate_known_fields_accepts_valid_payload() {
+        let payload = serde_json::json!({ "assetCode": "USD", "limit": 10 });
+        assert!(validate_known_fields(&payload, &["assetCode", "limit"]).is_ok());
+    }
+
+    #[test]
+    fn test_validate_known_fields_rejects_unknown_field() {
+        let payload = serde_json::json!({ "assetCode": "USD", "typoField": true });
+        let err = validate_known_fields(&payload, &["assetCode", "limit"]).unwrap_err();
+        assert!(err.contains("typoField"), "error should name field: {}", err);
+    }
+
+    #[test]
+    fn test_unknown_field_error_names_field() {
+        let err = unknown_field_error("staleField");
+        assert!(err.contains("VALIDATION_ERROR"));
+        assert!(err.contains("staleField"));
     }
 }

@@ -108,6 +108,8 @@ spec:
 
 The drain timeout defaults to 30 seconds. To change it, set the `DRAIN_TIMEOUT_SECS` environment variable. The `ReadinessState` is constructed in `src/main.rs` — update the constructor call there if you need a code-level default change.
 
+For the complete list of environment variables read by the service — including types, defaults, and which are required — see the [Configuration Reference](./configuration-reference.md).
+
 ---
 
 ## Testing Locally
