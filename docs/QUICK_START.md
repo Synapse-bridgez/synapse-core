@@ -25,9 +25,9 @@ git checkout develop
 git checkout -b feat/your-feature
 
 # 2. Environment
-cp .env.example.failover .env
+cp .env.development .env
 # Edit .env with your settings (DATABASE_URL, STELLAR_HORIZON_URL, ANCHOR_WEBHOOK_SECRET)
-# Profile defaults for APP_ENV=development are loaded from .env.development
+# See docs/setup.md for the full environment walkthrough (.env.development, .env.production, .env.example.failover)
 
 # 3. Start services
 docker compose -f docker-compose.dev.yml up -d

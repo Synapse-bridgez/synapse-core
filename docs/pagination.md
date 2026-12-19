@@ -27,7 +27,7 @@ pub async fn list_transactions(
 
 ### Parameters
 
-- **limit**: Maximum number of records to return (typically 20-100)
+- **limit**: Maximum number of records to return. When omitted, the API defaults to **20** records; the maximum allowed limit is **100** (larger values are clamped). These values are shared by the REST and GraphQL pagination surfaces.
 - **cursor**: Optional tuple of `(timestamp, uuid)` marking the starting position
 - **backward**: Direction of pagination
   - `false`: Forward (most recent first, then older)
@@ -122,6 +122,7 @@ This applies the same cursor-based pagination with additional WHERE clauses for 
    ```rust
    let limit = limit.clamp(1, MAX_LIMIT);
    ```
+   The default page size is **20** and `MAX_LIMIT` is **100**; both REST and GraphQL pagination use these same constants.
 
 2. **Cursor Validation**: Cursors are opaque to clients; validate format before use
 
@@ -129,7 +130,7 @@ This applies the same cursor-based pagination with additional WHERE clauses for 
 
 ## Best Practices
 
-1. **Use Reasonable Limits**: Typically 20-100 records per page
+1. **Use Reasonable Limits**: The default is 20 records per page and the maximum is 100
 2. **Cache Cursors**: Store cursors client-side to avoid re-fetching
 3. **Handle Empty Results**: Check for empty result sets to detect end of pagination.
    An empty page returns `next_cursor: null` (no cursor is encoded from an absent row).

@@ -82,6 +82,58 @@ pub enum AuthError {
 
     #[error("Rate limit exceeded — retry after {0}s")]
     RateLimited(u64),
+
+    /// Represents a missing API key in the request.
+    ///
+    /// **Security Invariant**: Does not expose request headers or any
+    /// partial credential values.
+    ///
+    /// Causes:
+    /// - No `X-API-Key` header was provided
+    /// - API key header was present but empty
+    ///
+    /// Callers should: Return 401 Unauthorized.
+    #[error("Missing API key")]
+    MissingApiKey,
+
+    /// Represents an API key that is present but not valid.
+    ///
+    /// **Security Invariant**: The error message MUST NOT contain the
+    /// supplied API key value.
+    ///
+    /// Causes:
+    /// - API key does not match any configured key
+    /// - API key has been revoked
+    ///
+    /// Callers should: Return 401 Unauthorized.
+    #[error("Invalid API key")]
+    InvalidApiKey(String),
+
+    /// Represents a missing or malformed Authorization header.
+    ///
+    /// **Security Invariant**: Does not expose the header value.
+    ///
+    /// Causes:
+    /// - No `Authorization` header was provided
+    /// - Header does not use the expected scheme
+    ///
+    /// Callers should: Return 401 Unauthorized.
+    #[error("Missing or malformed authorization header")]
+    MissingAuthorizationHeader,
+
+    /// Represents an authentication failure reported by the Vault backend
+    /// (e.g. login rejected, token lookup failed).
+    ///
+    /// **Security Invariant**: The error message MUST NOT contain the vault
+    /// endpoint URL, internal error responses from Vault, or stack traces.
+    ///
+    /// Causes:
+    /// - Vault rejected the login attempt
+    /// - Token lookup returned no data
+    ///
+    /// Callers should: Return 401 Unauthorized.
+    #[error("Authentication failed")]
+    AuthenticationFailed(String),
 }
 
 impl AuthError {
@@ -96,6 +148,10 @@ impl AuthError {
             AuthError::Validation(_) => 400,
             AuthError::Vault(_) => 502,
             AuthError::RateLimited(_) => 429,
+            AuthError::MissingApiKey
+            | AuthError::InvalidApiKey(_)
+            | AuthError::MissingAuthorizationHeader
+            | AuthError::AuthenticationFailed(_) => 401,
         }
     }
 
@@ -111,6 +167,11 @@ impl AuthError {
     /// - `ERR_AUTH_003` - InsufficientPermissions
     /// - `ERR_AUTH_004` - Vault (service unavailable)
     /// - `ERR_AUTH_005` - Validation
+    /// - `ERR_AUTH_006` - RateLimited
+    /// - `ERR_AUTH_007` - MissingApiKey
+    /// - `ERR_AUTH_008` - InvalidApiKey
+    /// - `ERR_AUTH_009` - MissingAuthorizationHeader
+    /// - `ERR_AUTH_010` - AuthenticationFailed
     pub fn code(&self) -> &'static str {
         match self {
             AuthError::InvalidCredentials(_) => "ERR_AUTH_001",
@@ -119,6 +180,10 @@ impl AuthError {
             AuthError::Vault(_) => "ERR_AUTH_004",
             AuthError::Validation(_) => "ERR_AUTH_005",
             AuthError::RateLimited(_) => "ERR_AUTH_006",
+            AuthError::MissingApiKey => "ERR_AUTH_007",
+            AuthError::InvalidApiKey(_) => "ERR_AUTH_008",
+            AuthError::MissingAuthorizationHeader => "ERR_AUTH_009",
+            AuthError::AuthenticationFailed(_) => "ERR_AUTH_010",
         }
     }
 
@@ -390,5 +455,57 @@ mod tests {
         assert_eq!(e.status_code(), 429);
         assert_eq!(e.code(), "ERR_AUTH_006");
         assert!(e.to_string().contains("30"));
+    }
+
+    #[test]
+    fn test_missing_api_key_status() {
+        let e = AuthError::MissingApiKey;
+        assert_eq!(e.status_code(), 401);
+        assert_eq!(e.code(), "ERR_AUTH_007");
+        assert!(e.to_string().contains("Missing API key"));
+    }
+
+    #[test]
+    fn test_invalid_api_key_status() {
+        let e = AuthError::InvalidApiKey("sk_live_secret".into());
+        assert_eq!(e.status_code(), 401);
+        assert_eq!(e.code(), "ERR_AUTH_008");
+        assert!(!e.to_string().contains("sk_live_secret"));
+    }
+
+    #[test]
+    fn test_missing_authorization_header_status() {
+        let e = AuthError::MissingAuthorizationHeader;
+        assert_eq!(e.status_code(), 401);
+        assert_eq!(e.code(), "ERR_AUTH_009");
+    }
+
+    #[test]
+    fn test_authentication_failed_status() {
+        let e = AuthError::AuthenticationFailed("vault login rejected".into());
+        assert_eq!(e.status_code(), 401);
+        assert_eq!(e.code(), "ERR_AUTH_010");
+        assert!(!e.to_string().contains("vault login rejected"));
+    }
+
+    #[test]
+    fn test_all_variants_map_to_documented_status_and_code() {
+        let cases: Vec<(AuthError, u16, &str)> = vec![
+            (AuthError::InvalidCredentials("x".into()), 401, "ERR_AUTH_001"),
+            (AuthError::TokenExpired, 401, "ERR_AUTH_002"),
+            (AuthError::InsufficientPermissions("x".into()), 403, "ERR_AUTH_003"),
+            (AuthError::Vault("x".into()), 502, "ERR_AUTH_004"),
+            (AuthError::Validation("x".into()), 400, "ERR_AUTH_005"),
+            (AuthError::RateLimited(1), 429, "ERR_AUTH_006"),
+            (AuthError::MissingApiKey, 401, "ERR_AUTH_007"),
+            (AuthError::InvalidApiKey("x".into()), 401, "ERR_AUTH_008"),
+            (AuthError::MissingAuthorizationHeader, 401, "ERR_AUTH_009"),
+            (AuthError::AuthenticationFailed("x".into()), 401, "ERR_AUTH_010"),
+        ];
+
+        for (err, status, code) in cases {
+            assert_eq!(err.status_code(), status, "status mismatch for {:?}", err);
+            assert_eq!(err.code(), code, "code mismatch for {:?}", err);
+        }
     }
 }

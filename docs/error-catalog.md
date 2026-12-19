@@ -20,8 +20,8 @@ All error responses follow this format:
 
 | Code | HTTP Status | Description | Retryable |
 |------|-------------|-------------|-----------|
-| ERR_DATABASE_001 | 500 | Database connection error (`AppError::Database`) | Yes |
-| ERR_DATABASE_002 | 500 | Database query execution error (`AppError::DatabaseError`) | Yes |
+| ERR_DATABASE_001 | 500 | Database error (`AppError::Database`); `sqlx::Error::RowNotFound` is mapped to `ERR_NOT_FOUND_001` instead | Yes |
+| ERR_DATABASE_002 | 500 | Database error reported as a string (`AppError::DatabaseError`) | Yes |
 
 ### Validation Errors (ERR_VALIDATION_xxx)
 
@@ -128,6 +128,17 @@ Every variant of `AppError` in `src/error.rs` and the code and status it produce
 | `Redis(redis::RedisError)` | ERR_REDIS_001 | 500 | A Redis operation failed. The raw cause is logged, not returned. |
 | `Anyhow(anyhow::Error)` | ERR_INTERNAL_001 | 500 | An uncategorised internal error. |
 
+## Module Error Types
+
+The per-module error types below are not part of `AppError` and do not produce the `ERR_*` codes above. They are listed here so the catalog stays in sync with the error types defined in the codebase.
+
+| Module | Error Type | Notes |
+|--------|------------|-------|
+| `src/auth/error.rs` | `AuthError` | Authentication and authorization failures raised inside the auth module. |
+| `src/graphql/error.rs` | `GraphQLError` | GraphQL request and resolver failures. |
+| `src/security/error.rs` | `SecurityError` | Security policy and validation failures. |
+| `src/telemetry/error_handling.rs` | Telemetry error handling | Error classification and reporting helpers for telemetry. |
+
 ## Using Error Codes
 
 ### Programmatic Retry Logic
@@ -168,6 +179,7 @@ This error catalog is version 1.0.0. API consumers can retrieve the latest versi
 ## Changelog
 
 - 1.0.0 - Initial error catalog with 19 error codes
+- 1.0.1 - Synced catalog with the current `AppError` variants and added the module error types section
 
 ## Retrying 429 responses
 
