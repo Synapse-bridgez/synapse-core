@@ -44,6 +44,45 @@ pub fn validate_amount_upper_bound(
     Ok(())
 }
 
+/// Validate that a decimal amount string is strictly positive, matching the
+/// `^[0-9]+(\.[0-9]+)?$` constraint used by the live swap path. Zero, negative
+/// and non-numeric amounts are rejected. Returns `Err` with the offending field
+/// name and a human-readable reason suitable for per-record reporting.
+pub fn validate_amount_positive(field: &str, amount: &str) -> Result<(), (String, String)> {
+    let trimmed = amount.trim();
+
+    let is_decimal = !trimmed.is_empty()
+        && trimmed
+            .split_once('.')
+            .map(|(int_part, frac_part)| {
+                !int_part.is_empty()
+                    && !frac_part.is_empty()
+                    && int_part.bytes().all(|b| b.is_ascii_digit())
+                    && frac_part.bytes().all(|b| b.is_ascii_digit())
+            })
+            .unwrap_or_else(|| trimmed.bytes().all(|b| b.is_ascii_digit()));
+
+    if !is_decimal {
+        return Err((
+            field.to_string(),
+            format!("amount '{}' must be a non-negative decimal string", amount),
+        ));
+    }
+
+    let is_zero = trimmed
+        .bytes()
+        .all(|b| b == b'0' || b == b'.');
+
+    if is_zero {
+        return Err((
+            field.to_string(),
+            format!("amount '{}' must be greater than zero", amount),
+        ));
+    }
+
+    Ok(())
+}
+
 /// JSON schema for callback payload (v1)
 fn callback_schema_v1() -> serde_json::Value {
     json!({
@@ -269,5 +308,34 @@ mod tests {
             .expect_err("amount above ledger max must be rejected");
         assert_eq!(err.0, "amount");
         assert_eq!(err.1, LEDGER_AMOUNT_MAX);
+    }
+
+    #[test]
+    fn test_amount_positive_accepts_positive_values() {
+        assert!(validate_amount_positive("amount", "1").is_ok());
+        assert!(validate_amount_positive("amount", "100.50").is_ok());
+        assert!(validate_amount_positive("amount", "0.0001").is_ok());
+    }
+
+    #[test]
+    fn test_amount_positive_rejects_zero() {
+        let err = validate_amount_positive("amount", "0")
+            .expect_err("zero amount must be rejected");
+        assert_eq!(err.0, "amount");
+
+        let err = validate_amount_positive("amount", "0.00")
+            .expect_err("zero decimal amount must be rejected");
+        assert_eq!(err.0, "amount");
+    }
+
+    #[test]
+    fn test_amount_positive_rejects_negative() {
+        let err = validate_amount_positive("amount", "-5")
+            .expect_err("negative amount must be rejected");
+        assert_eq!(err.0, "amount");
+
+        let err = validate_amount_positive("amount", "-100.50")
+            .expect_err("negative decimal amount must be rejected");
+        assert_eq!(err.0, "amount");
     }
 }
