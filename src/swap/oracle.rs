@@ -54,6 +54,64 @@ pub enum PriceSourceError {
     Invalid(String),
 }
 
+/// Error returned when an incoming oracle price is rejected.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum OraclePriceError {
+    /// The parsed price was not finite (e.g. `NaN`, `+inf`, `-inf`).
+    #[error("oracle price is not finite: {0}")]
+    NotFinite(String),
+    /// The parsed price was zero or negative.
+    #[error("oracle price must be strictly positive: {0}")]
+    NotPositive(String),
+}
+
+/// Validate a raw price string and convert it into a [`BigDecimal`].
+///
+/// Rejects values that fail to parse, are non-finite (`NaN`, `+inf`, `-inf`),
+/// or are not strictly greater than zero.
+pub fn validate_price(raw: &str) -> Result<BigDecimal, OraclePriceError> {
+    let parsed: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| OraclePriceError::NotFinite(raw.to_string()))?;
+    if !parsed.is_finite() {
+        return Err(OraclePriceError::NotFinite(raw.to_string()));
+    }
+    if parsed <= 0.0 {
+        return Err(OraclePriceError::NotPositive(raw.to_string()));
+    }
+    BigDecimal::from_str(raw.trim()).map_err(|_| OraclePriceError::NotFinite(raw.to_string()))
+}
+
+/// Holds the last accepted oracle price for a pair.
+#[derive(Debug, Clone)]
+pub struct OraclePriceFeed {
+    price: BigDecimal,
+}
+
+impl OraclePriceFeed {
+    /// Build a feed seeded with an initial (already validated) price.
+    pub fn new(initial: BigDecimal) -> Self {
+        Self { price: initial }
+    }
+
+    /// Read the current price. Signature is stable for callers such as
+    /// `src/swap/mod.rs`.
+    pub fn current_price(&self) -> BigDecimal {
+        self.price.clone()
+    }
+
+    /// Parse and validate an incoming price, updating the stored price only
+    /// when it is finite and strictly positive. Returns a typed error and
+    /// keeps the previous price otherwise.
+    pub fn update_from_raw(&mut self, raw: &str) -> Result<BigDecimal, OraclePriceError> {
+        let validated = validate_price(raw)?;
+        self.price = validated.clone();
+        Ok(validated)
+    }
+}
+=======
+
 /// A fixed-price adapter, useful for the primary feed and for tests.
 #[derive(Debug, Clone)]
 pub struct StaticPriceSource {
@@ -447,5 +505,63 @@ mod tests {
         let outcome = quorum.quote("BTC", "USD").await;
         assert_eq!(outcome.price, Some(BigDecimal::from_str("100").unwrap()));
         assert!(outcome.degraded.is_none());
+    }
+}
+
+#[cfg(test)]
+mod price_validation_tests {
+    use super::*;
+    use std::str::FromStr;
+
+    fn feed() -> OraclePriceFeed {
+        OraclePriceFeed::new(BigDecimal::from_str("100").unwrap())
+    }
+
+    #[test]
+    fn rejects_nan_and_keeps_previous_price() {
+        let mut f = feed();
+        let err = f.update_from_raw("NaN").unwrap_err();
+        assert!(matches!(err, OraclePriceError::NotFinite(_)));
+        assert_eq!(f.current_price(), BigDecimal::from_str("100").unwrap());
+    }
+
+    #[test]
+    fn rejects_positive_infinity_and_keeps_previous_price() {
+        let mut f = feed();
+        let err = f.update_from_raw("inf").unwrap_err();
+        assert!(matches!(err, OraclePriceError::NotFinite(_)));
+        assert_eq!(f.current_price(), BigDecimal::from_str("100").unwrap());
+    }
+
+    #[test]
+    fn rejects_negative_infinity_and_keeps_previous_price() {
+        let mut f = feed();
+        let err = f.update_from_raw("-inf").unwrap_err();
+        assert!(matches!(err, OraclePriceError::NotFinite(_)));
+        assert_eq!(f.current_price(), BigDecimal::from_str("100").unwrap());
+    }
+
+    #[test]
+    fn rejects_zero_and_keeps_previous_price() {
+        let mut f = feed();
+        let err = f.update_from_raw("0.0").unwrap_err();
+        assert!(matches!(err, OraclePriceError::NotPositive(_)));
+        assert_eq!(f.current_price(), BigDecimal::from_str("100").unwrap());
+    }
+
+    #[test]
+    fn rejects_negative_and_keeps_previous_price() {
+        let mut f = feed();
+        let err = f.update_from_raw("-42.5").unwrap_err();
+        assert!(matches!(err, OraclePriceError::NotPositive(_)));
+        assert_eq!(f.current_price(), BigDecimal::from_str("100").unwrap());
+    }
+
+    #[test]
+    fn accepts_valid_positive_price() {
+        let mut f = feed();
+        let updated = f.update_from_raw("123.45").unwrap();
+        assert_eq!(updated, BigDecimal::from_str("123.45").unwrap());
+        assert_eq!(f.current_price(), BigDecimal::from_str("123.45").unwrap());
     }
 }
