@@ -8,14 +8,18 @@ use opentelemetry::{metrics::Counter, KeyValue};
 
 #[derive(Debug, Error)]
 pub enum CircuitBreakerError {
-    #[error("Circuit breaker is open")]
-    Open,
+    #[error("Circuit breaker is open; last failure: {0}")]
+    Open(String),
     /// The breaker was half-open, let one probe call through, and the probe
     /// failed, so the breaker is open again. The probe's own error is kept as
     /// the `source`, so callers can tell "the breaker is open" (match on this
     /// variant) from "the downstream failed" (inspect the source).
-    #[error("Circuit breaker is open: half-open probe failed")]
-    ProbeFailed(#[source] Box<dyn std::error::Error + Send + Sync>),
+    #[error("Circuit breaker is open: half-open probe failed; last failure: {last_error}")]
+    ProbeFailed {
+        last_error: String,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,7 +94,11 @@ impl CircuitBreaker {
                     state.state = CircuitState::HalfOpen;
                     is_probe = true;
                 } else {
-                    return Err(Box::new(CircuitBreakerError::Open));
+                    let last_error = state
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "unknown error".to_string());
+                    return Err(Box::new(CircuitBreakerError::Open(last_error)));
                 }
             }
             _ => {}
@@ -130,7 +138,19 @@ impl CircuitBreaker {
         match result {
             // A failed half-open probe re-opens the breaker; surface the
             // breaker's open error and keep the probe error as its source.
-            Err(probe_err) if is_probe => Err(Box::new(CircuitBreakerError::ProbeFailed(probe_err))),
+            Err(probe_err) if is_probe => {
+                let last_error = self
+                    .state
+                    .lock()
+                    .await
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| probe_err.to_string());
+                Err(Box::new(CircuitBreakerError::ProbeFailed {
+                    last_error,
+                    source: probe_err,
+                }))
+            }
             other => other,
         }
     }
@@ -265,7 +285,27 @@ mod tests {
         // Immediate call → fast-fail
         let result = cb.call(|| async { ok() }).await;
         assert!(result.is_err());
-        assert_eq!(result.unwrap_err().to_string(), "Circuit breaker is open");
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("Circuit breaker is open"));
+        assert!(msg.contains("simulated failure"));
+    }
+
+    #[tokio::test]
+    async fn open_error_includes_triggering_failure_message() {
+        let cb = make_cb(1, 3600); // trip on first failure
+
+        let _ = cb
+            .call(|| async {
+                Err::<(), _>("upstream timeout".into())
+            })
+            .await;
+
+        assert!(matches!(cb.get_state().await.state, CircuitState::Open));
+
+        let err = cb.call(|| async { ok() }).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("Circuit breaker is open"));
+        assert!(msg.contains("upstream timeout"));
     }
 
     #[tokio::test]

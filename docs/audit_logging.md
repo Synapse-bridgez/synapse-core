@@ -218,6 +218,27 @@ for (id, entity_id, entity_type, action, old_val, new_val, actor, timestamp) in 
 }
 ```
 
+## Batched audit log writes
+
+For non-transactional audit write paths that do not need to participate in a
+business-entity transaction, `src/db/audit.rs` provides `AuditLogBatcher`.
+
+- **Buffering:** records are queued in memory and flushed as a batch.
+- **Size trigger:** when the buffer reaches `DEFAULT_AUDIT_BATCH_SIZE` (100),
+  the batcher flushes automatically.
+- **Time trigger:** the application spawns a periodic flush loop using
+  `audit_flush_interval()` (default 5 seconds, configurable via
+  `AUDIT_LOG_FLUSH_INTERVAL_SECS`).
+- **Single connection/transaction per flush:** `PgAuditLogSink::write_batch`
+  opens one database transaction and writes the whole batch before committing.
+- **Failure behavior:** if a flush fails, the batch is restored to the buffer
+  and the error is returned to the caller; records are not dropped silently.
+- **Shutdown:** the application flushes the batcher during graceful shutdown so
+  buffered records are not lost when the process exits.
+
+Transactional audit writes that must commit atomically with business changes
+continue to use `AuditLog::log()` with the caller's SQL transaction.
+
 ## Retention and archival
 
 `audit::run_retention` (in `src/db/audit.rs`) enforces the retention period:
