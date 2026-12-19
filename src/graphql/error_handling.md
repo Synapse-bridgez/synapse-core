@@ -118,9 +118,58 @@ query {
 
 ### 5. Database Errors
 
-Database errors occur when there's an issue with the underlying database operations. These are typically logged server-side and a generic error is returned to the client.
+Database errors occur when there's an issue with the underlying database operations. Known database error classes are mapped to distinct GraphQL error codes so clients can distinguish between failure modes, while the message stays generic to avoid leaking raw SQL or table names. The full error (including the request ID, when available) is logged server-side.
 
-**Example:**
+| Database error class | GraphQL error code | Client message |
+| --- | --- | --- |
+| Unique violation | `DATABASE_UNIQUE_VIOLATION` | `A resource with the same unique value already exists` |
+| Foreign key violation | `DATABASE_FOREIGN_KEY_VIOLATION` | `The operation references a resource that does not exist` |
+| Connection failure | `DATABASE_CONNECTION_ERROR` | `The database is temporarily unavailable` |
+| Any other database error | `DATABASE_ERROR` | `Database operation failed` |
+
+**Example (unique violation):**
+```json
+{
+  "errors": [
+    {
+      "message": "A resource with the same unique value already exists",
+      "extensions": {
+        "code": "DATABASE_UNIQUE_VIOLATION"
+      }
+    }
+  ]
+}
+```
+
+**Example (foreign key violation):**
+```json
+{
+  "errors": [
+    {
+      "message": "The operation references a resource that does not exist",
+      "extensions": {
+        "code": "DATABASE_FOREIGN_KEY_VIOLATION"
+      }
+    }
+  ]
+}
+```
+
+**Example (connection failure):**
+```json
+{
+  "errors": [
+    {
+      "message": "The database is temporarily unavailable",
+      "extensions": {
+        "code": "DATABASE_CONNECTION_ERROR"
+      }
+    }
+  ]
+}
+```
+
+**Example (unclassified database error):**
 ```json
 {
   "errors": [
@@ -133,6 +182,8 @@ Database errors occur when there's an issue with the underlying database operati
   ]
 }
 ```
+
+Note: The codes are specific, but the messages are intentionally generic. Raw SQL, constraint names, and table names are never returned to clients; they are only written to server-side logs along with the request ID if one is available.
 
 ### 6. Query Complexity Errors
 
@@ -191,21 +242,19 @@ impl TransactionQuery {
 
 ### Pattern 2: Database Error Mapping
 
-Convert database errors to appropriate GraphQL errors:
+Convert database errors to appropriate GraphQL errors using the shared mapping helper, which classifies the error, logs the full detail server-side (with the request ID when available), and returns a generic message with a specific code:
 
 ```rust
 async fn transaction(&self, ctx: &Context<'_>, id: Uuid) -> Result<Transaction> {
     let state = ctx.data::<AppState>()?;
+    let request_id = ctx.data::<RequestId>().ok().map(|r| r.0.clone());
     queries::get_transaction(&state.db, id)
         .await
-        .map_err(|e| {
-            // Log the actual error server-side
-            tracing::error!("Failed to fetch transaction: {}", e);
-            // Return generic error to client
-            async_graphql::Error::new("Failed to fetch transaction")
-        })
+        .map_err(|e| map_database_error(e, request_id.as_deref()))
 }
 ```
+
+`map_database_error` maps unique violations to `DATABASE_UNIQUE_VIOLATION`, foreign key violations to `DATABASE_FOREIGN_KEY_VIOLATION`, connection failures to `DATABASE_CONNECTION_ERROR`, and everything else to `DATABASE_ERROR`.
 
 ### Pattern 3: Contextual Error Messages
 
@@ -251,7 +300,10 @@ The GraphQL module uses error extensions to provide additional context:
 - `AUTHENTICATION_ERROR`: Authentication required or failed
 - `AUTHORIZATION_ERROR`: User lacks permission
 - `NOT_FOUND`: Resource not found
-- `DATABASE_ERROR`: Database operation failed
+- `DATABASE_ERROR`: Database operation failed (unclassified database error)
+- `DATABASE_UNIQUE_VIOLATION`: A unique constraint was violated
+- `DATABASE_FOREIGN_KEY_VIOLATION`: A foreign key constraint was violated
+- `DATABASE_CONNECTION_ERROR`: The database connection failed or is unavailable
 - `COMPLEXITY_ERROR`: Query too complex
 - `INTERNAL_ERROR`: Unexpected server error
 

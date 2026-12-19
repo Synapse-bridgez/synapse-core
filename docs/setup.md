@@ -30,6 +30,23 @@ The script will:
 
 If you prefer to set things up manually, follow the steps below.
 
+### `cargo xtask setup`
+
+You can also bootstrap the environment with the xtask command:
+
+```bash
+cargo xtask setup
+```
+
+This copies the repository's `.env.development` template into place. If a
+`.env.development` file already exists, setup leaves it untouched and prints a
+short note saying it was skipped, so your local database URL and port
+customisations are preserved. To overwrite an existing file, pass `--force`:
+
+```bash
+cargo xtask setup --force
+```
+
 ---
 
 ## Prerequisites
