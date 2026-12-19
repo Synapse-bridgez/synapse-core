@@ -335,6 +335,22 @@ Signed Content: <timestamp>.<raw_json>
 | 400 | Failed to read request body | Body parsing error |
 | 500 | Invalid webhook secret configuration | Server configuration error |
 
+## Metrics
+
+Every failed webhook signature verification increments the counter `webhook_signature_verification_failures_total`, exposed on the metrics endpoint. The counter carries a `reason` label identifying why verification failed:
+
+| `reason` label | Description |
+|----------------|-------------|
+| `missing_header` | The signature or timestamp header was not present in the request |
+| `invalid_signature` | The signature was malformed or did not match the computed value |
+| `expired_timestamp` | The timestamp fell outside the configured replay window |
+
+The HTTP response returned to the caller is unchanged by this metric. Use the counter to alert on spikes of rejected webhooks, for example:
+
+```promql
+increase(webhook_signature_verification_failures_total[5m]) > 10
+```
+
 ## References
 
 - [Stellar Anchor Platform Authentication](https://developers.stellar.org/docs/anchoring-platform/admin-guide/authentication)

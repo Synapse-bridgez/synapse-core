@@ -19,9 +19,11 @@
 //! - **Constant-time comparison** — HMAC verification uses `subtle::ConstantTimeEq`
 //!   to prevent timing side-channels.
 
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hmac::{Hmac, Mac};
+use prometheus::{IntCounterVec, Opts, Registry};
 use sha2::Sha256;
 
 use crate::telemetry::error_handling::TelemetryError;
@@ -45,6 +47,49 @@ pub const MAX_TIMESTAMP_SKEW_SECS: u64 = 300; // 5 minutes
 
 /// Header name carrying the HMAC-SHA256 signature.
 pub const SIGNATURE_HEADER: &str = "X-Webhook-Signature";
+
+/// Metric name for webhook signature verification failures.
+pub const SIGNATURE_FAILURE_METRIC: &str = "webhook_signature_verification_failures_total";
+
+/// Label value: the signature header was missing or empty.
+pub const REASON_MISSING_HEADER: &str = "missing_header";
+
+/// Label value: the signature did not match the expected HMAC.
+pub const REASON_INVALID_SIGNATURE: &str = "invalid_signature";
+
+/// Label value: the payload timestamp was outside the allowed window.
+pub const REASON_EXPIRED_TIMESTAMP: &str = "expired_timestamp";
+
+/// Returns the process-wide counter tracking webhook signature verification
+/// failures, labelled by `reason`.
+pub fn signature_failure_counter() -> &'static IntCounterVec {
+    static COUNTER: OnceLock<IntCounterVec> = OnceLock::new();
+    COUNTER.get_or_init(|| {
+        let counter = IntCounterVec::new(
+            Opts::new(
+                SIGNATURE_FAILURE_METRIC,
+                "Total number of webhook signature verification failures by reason",
+            ),
+            &["reason"],
+        )
+        .expect("valid webhook signature failure metric definition");
+        // Register with the default registry; ignore duplicate registration.
+        let _ = prometheus::default_registry().register(Box::new(counter.clone()));
+        counter
+    })
+}
+
+/// Registers the webhook signature failure counter with the given registry.
+///
+/// Returns an error if the metric cannot be registered (e.g. duplicate name).
+pub fn register_signature_failure_metric(registry: &Registry) -> prometheus::Result<()> {
+    registry.register(Box::new(signature_failure_counter().clone()))
+}
+
+/// Increments the webhook signature verification failure counter for `reason`.
+pub fn record_signature_failure(reason: &str) {
+    signature_failure_counter().with_label_values(&[reason]).inc();
+}
 
 // ---------------------------------------------------------------------------
 // Payload types
@@ -397,5 +442,21 @@ mod tests {
         let body = valid_body(now_ms());
         let result = handler.process(&body, "not-hex!!");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn signature_failure_counter_increments_per_reason() {
+        let counter = signature_failure_counter();
+
+        for reason in [
+            REASON_MISSING_HEADER,
+            REASON_INVALID_SIGNATURE,
+            REASON_EXPIRED_TIMESTAMP,
+        ] {
+            let before = counter.with_label_values(&[reason]).get();
+            record_signature_failure(reason);
+            let after = counter.with_label_values(&[reason]).get();
+            assert_eq!(after, before + 1, "counter did not increment for {reason}");
+        }
     }
 }

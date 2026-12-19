@@ -1,5 +1,41 @@
 use serde_json::Value;
 
+/// Escapes a value for inclusion in a CSV export field.
+///
+/// Control characters below `0x20` other than tab are stripped so embedded
+/// newlines or NUL bytes cannot break the row structure of the export. Quotes
+/// and commas are handled by quoting the field, and values starting with a
+/// formula prefix (`=`, `+`, `-`) are prefixed with a single quote.
+pub fn escape_csv_field(value: &str) -> String {
+    let mut cleaned = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch == '\t' || !ch.is_control() {
+            cleaned.push(ch);
+        }
+    }
+
+    let needs_formula_guard = cleaned.starts_with('=') || cleaned.starts_with('+') || cleaned.starts_with('-');
+    let needs_quoting = needs_formula_guard || cleaned.contains(',') || cleaned.contains('"');
+
+    if needs_quoting {
+        let mut out = String::with_capacity(cleaned.len() + 3);
+        if needs_formula_guard {
+            out.push('\'');
+        }
+        out.push('"');
+        for ch in cleaned.chars() {
+            if ch == '"' {
+                out.push('"');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
+    } else {
+        cleaned
+    }
+}
+
 /// Sanitizes sensitive fields in JSON payloads for logging.
 ///
 /// This only masks the values of sensitive keys. It never HTML-escapes or
@@ -237,6 +273,29 @@ mod tests {
         assert!(sanitized["normal_field"].is_null());
         assert_eq!(sanitized["nested"]["secret"], "****");
         assert!(sanitized["nested"]["data"].is_null());
+    }
+
+    #[test]
+    fn escape_csv_field_strips_crlf_and_nul() {
+        let escaped = escape_csv_field("line1\r\nline2\0end");
+        assert_eq!(escaped, "line1line2end");
+        assert_eq!(escaped.lines().count(), 1);
+    }
+
+    #[test]
+    fn escape_csv_field_preserves_tab() {
+        let escaped = escape_csv_field("col1\tcol2");
+        assert_eq!(escaped, "col1\tcol2");
+        assert_eq!(escaped.lines().count(), 1);
+    }
+
+    #[test]
+    fn escape_csv_field_preserves_quotes_commas_and_formula_prefix() {
+        assert_eq!(escape_csv_field("a,b"), "\"a,b\"");
+        assert_eq!(escape_csv_field("say \"hi\""), "\"say \"\"hi\"\"\"");
+        assert_eq!(escape_csv_field("=SUM(A1)"), "'\"=SUM(A1)\"");
+        assert_eq!(escape_csv_field("+1"), "'\"+1\"");
+        assert_eq!(escape_csv_field("-1"), "'\"-1\"");
     }
 
     #[test]
