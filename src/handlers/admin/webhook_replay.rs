@@ -12,12 +12,32 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+/// Maximum allowed clock skew for replay timestamps (in seconds).
+pub const REPLAY_TIMESTAMP_SKEW_SECS: i64 = 300;
+
 /// Request to replay a single webhook
 #[derive(Debug, Deserialize)]
 pub struct ReplayWebhookRequest {
     /// Whether to run in dry-run mode (test without committing)
     #[serde(default)]
     pub dry_run: bool,
+    /// Optional timestamp of the webhook being replayed
+    #[serde(default)]
+    pub timestamp: Option<DateTime<Utc>>,
+}
+
+/// Validate that a replay timestamp is not in the future beyond the allowed skew.
+///
+/// Returns the same error shape used for out-of-window timestamps.
+pub fn validate_replay_timestamp(timestamp: DateTime<Utc>) -> Result<(), AppError> {
+    let now = Utc::now();
+    let max_allowed = now + chrono::Duration::seconds(REPLAY_TIMESTAMP_SKEW_SECS);
+    if timestamp > max_allowed {
+        return Err(AppError::BadRequest(format!(
+            "Replay timestamp {timestamp} is outside the allowed window (max {max_allowed})"
+        )));
+    }
+    Ok(())
 }
 
 /// Request to replay multiple webhooks in batch
@@ -188,6 +208,11 @@ pub async fn replay_webhook(
         transaction_id,
         request.dry_run
     );
+
+    // Reject timestamps in the future beyond the allowed skew before storing anything.
+    if let Some(timestamp) = request.timestamp {
+        validate_replay_timestamp(timestamp)?;
+    }
 
     // Retrieve the original payload from audit logs
     let transaction = get_webhook_payload_from_audit(&pool, transaction_id).await?;
@@ -483,6 +508,58 @@ mod tests {
         PgPool::connect(&database_url)
             .await
             .expect("failed to connect to test database")
+    }
+
+    #[test]
+    fn future_timestamp_beyond_window_is_rejected() {
+        let far_future = Utc::now() + chrono::Duration::days(365);
+        let err = validate_replay_timestamp(far_future).unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
+    }
+
+    #[test]
+    fn timestamp_within_skew_is_accepted() {
+        let now = Utc::now();
+        assert!(validate_replay_timestamp(now).is_ok());
+        assert!(validate_replay_timestamp(now + chrono::Duration::seconds(60)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn replay_far_future_timestamp_is_rejected_and_not_stored() {
+        let pool = test_pool().await;
+        let app = Router::new()
+            .route("/admin/webhooks/replay/:id", post(replay_webhook))
+            .with_state(pool.clone());
+
+        let transaction_id = Uuid::new_v4();
+        let far_future = Utc::now() + chrono::Duration::days(365);
+        let body = serde_json::json!({
+            "dry_run": false,
+            "timestamp": far_future,
+        });
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/webhooks/replay/{transaction_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM webhook_replay_history WHERE transaction_id = $1",
+        )
+        .bind(transaction_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, 0, "rejected replay must not be stored");
     }
 
     #[tokio::test]
