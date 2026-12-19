@@ -1,5 +1,6 @@
 use crate::db::queries::{search_audit_logs, AuditLogRow, AuditSearchParams};
 use crate::error::AppError;
+use crate::utils::cursor::{decode_cursor, encode_cursor};
 use crate::ApiState;
 use axum::{
     extract::{Query, State},
@@ -7,7 +8,6 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -36,8 +36,19 @@ pub struct AuditSearchQuery {
     pub export: bool,
 }
 
+/// Default page size when the client does not supply `limit`.
+const DEFAULT_PAGE_SIZE: i64 = 50;
+
+/// Hard upper bound on the page size; larger requests are clamped.
+const MAX_PAGE_SIZE: i64 = 200;
+
 fn default_limit() -> i64 {
-    50
+    DEFAULT_PAGE_SIZE
+}
+
+/// Clamp a requested page size into the documented `[1, MAX_PAGE_SIZE]` range.
+fn clamp_page_size(limit: i64) -> i64 {
+    limit.clamp(1, MAX_PAGE_SIZE)
 }
 
 /// Parse an optional RFC 3339 timestamp, returning a 400 on malformed input.
@@ -100,27 +111,6 @@ impl From<AuditLogRow> for AuditLogEntry {
 }
 
 // ---------------------------------------------------------------------------
-// Cursor encoding helpers
-// ---------------------------------------------------------------------------
-
-/// Encode `(timestamp, id)` into a URL-safe base64 string.
-fn encode_cursor(ts: DateTime<Utc>, id: Uuid) -> String {
-    let raw = format!("{},{}", ts.timestamp_nanos_opt().unwrap_or(0), id);
-    URL_SAFE_NO_PAD.encode(raw.as_bytes())
-}
-
-/// Decode a cursor string back to `(timestamp, id)`.
-fn decode_cursor(cursor: &str) -> Option<(DateTime<Utc>, Uuid)> {
-    let bytes = URL_SAFE_NO_PAD.decode(cursor).ok()?;
-    let s = std::str::from_utf8(&bytes).ok()?;
-    let mut parts = s.splitn(2, ',');
-    let nanos: i64 = parts.next()?.parse().ok()?;
-    let id: Uuid = parts.next()?.parse().ok()?;
-    let ts = DateTime::from_timestamp_nanos(nanos);
-    Some((ts, id))
-}
-
-// ---------------------------------------------------------------------------
 // CSV serialisation
 // ---------------------------------------------------------------------------
 
@@ -177,7 +167,7 @@ pub async fn search_audit_logs_handler(
 ) -> Result<Response, AppError> {
     crate::metrics::admin_audit_search_requests_total().add(1, &[]);
 
-    let limit = q.limit.clamp(1, 500);
+    let limit = clamp_page_size(q.limit);
 
     // Honour the documented `from`/`to` filters. Malformed timestamps are a
     // client error (400) rather than silently ignored. The legacy
@@ -192,11 +182,7 @@ pub async fn search_audit_logs_handler(
     };
 
     // `decode_cursor` returns `Option<(DateTime<Utc>, Uuid)>` (an invalid
-    // cursor is simply treated as "no cursor"), not a `Result` — `.map(...)`
-    // therefore produces `Option<Option<_>>`, which `.flatten()` collapses.
-    // The previous `.transpose().ok()` here never compiled (this file was
-    // never mod-declared, so it never ran through the compiler) — `.transpose()`
-    // only exists on `Option<Result<_, _>>`.
+    // cursor is simply treated as "no cursor").
     let cursor = q.cursor.as_deref().and_then(decode_cursor);
 
     let params = AuditSearchParams {
@@ -301,6 +287,56 @@ mod tests {
     #[test]
     fn test_default_limit() {
         assert_eq!(default_limit(), 50);
+    }
+
+    #[test]
+    fn test_page_size_is_clamped() {
+        assert_eq!(clamp_page_size(0), 1);
+        assert_eq!(clamp_page_size(-10), 1);
+        assert_eq!(clamp_page_size(25), 25);
+        assert_eq!(clamp_page_size(MAX_PAGE_SIZE), MAX_PAGE_SIZE);
+        assert_eq!(clamp_page_size(MAX_PAGE_SIZE + 1), MAX_PAGE_SIZE);
+        assert_eq!(clamp_page_size(10_000), MAX_PAGE_SIZE);
+    }
+
+    #[test]
+    fn test_multi_page_walk_cursor_advances() {
+        // Simulate a two-page walk over a descending list of rows.
+        let rows: Vec<AuditLogRow> = (0..5)
+            .map(|i| AuditLogRow {
+                id: Uuid::from_u128(i as u128 + 1),
+                entity_id: Uuid::nil(),
+                entity_type: "transaction".into(),
+                action: "status_update".into(),
+                old_val: None,
+                new_val: None,
+                actor: "admin".into(),
+                timestamp: Utc.with_ymd_and_hms(2026, 4, 26, 12, 0, i as u32).unwrap(),
+            })
+            .collect();
+
+        let page_size = clamp_page_size(2) as usize;
+        let first_page = &rows[..page_size];
+        let next_cursor = first_page
+            .last()
+            .map(|r| encode_cursor(r.timestamp, r.id))
+            .expect("first page should yield a cursor");
+
+        let (cursor_ts, cursor_id) = decode_cursor(&next_cursor).expect("cursor decodes");
+        assert_eq!(cursor_id, first_page.last().unwrap().id);
+        assert_eq!(
+            cursor_ts.timestamp_nanos_opt(),
+            first_page.last().unwrap().timestamp.timestamp_nanos_opt()
+        );
+
+        // Second page starts strictly after the cursor position.
+        let second_page: Vec<&AuditLogRow> = rows
+            .iter()
+            .filter(|r| (r.timestamp, r.id) < (cursor_ts, cursor_id))
+            .take(page_size)
+            .collect();
+        assert_eq!(second_page.len(), page_size);
+        assert_ne!(second_page[0].id, first_page[0].id);
     }
 
     #[test]

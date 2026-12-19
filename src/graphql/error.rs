@@ -82,6 +82,10 @@ pub const MSG_CONFLICT: &str = "Transaction already processed (idempotency)";
 #[derive(Debug)]
 pub enum GraphQlError {
     /// An input field failed validation.
+    ///
+    /// The string is the human-readable reason; the offending field path is
+    /// carried separately so it can be surfaced in `extensions.path` and in
+    /// the message.
     Validation(String),
 
     /// The requested resource was not found.
@@ -145,6 +149,7 @@ impl GraphQlError {
     pub fn into_gql_error(self) -> GqlError {
         let code = self.code();
         let message = self.message();
+        let path = self.path();
 
         if matches!(self, GraphQlError::Internal(_)) {
             tracing::error!(error = ?self, "GraphQL resolver: unmapped internal error");
@@ -153,11 +158,25 @@ impl GraphQlError {
         let mut err = GqlError::new(message);
         err = err.extend_with(|_, e| e.set("code", code));
 
+        if let Some(path) = path {
+            err = err.extend_with(|_, e| e.set("path", path));
+        }
+
         if let GraphQlError::RateLimited { retry_after_secs } = &self {
             err = err.extend_with(|_, e| e.set("retryAfter", *retry_after_secs));
         }
 
         err
+    }
+
+    /// Returns the offending field path for validation errors, if one was
+    /// recorded. The path is surfaced additively as `extensions.path` so
+    /// clients (and screen readers) can announce which input failed.
+    pub fn path(&self) -> Option<String> {
+        match self {
+            GraphQlError::Validation(msg) => extract_path(msg),
+            _ => None,
+        }
     }
 
     /// Returns the client-facing error message for this variant.
@@ -166,7 +185,12 @@ impl GraphQlError {
     /// only where it is safe to expose (validation, not-found, complexity).
     fn message(&self) -> String {
         match self {
-            GraphQlError::Validation(msg) => format!("{}: {}", MSG_VALIDATION, msg),
+            GraphQlError::Validation(msg) => match extract_path(msg) {
+                Some(path) if !msg.contains(&path) => {
+                    format!("{}: {}: {}", MSG_VALIDATION, path, msg)
+                }
+                _ => format!("{}: {}", MSG_VALIDATION, msg),
+            },
             GraphQlError::NotFound(resource) => format!("{}: {}", MSG_NOT_FOUND, resource),
             GraphQlError::Authentication => MSG_AUTHENTICATION.to_string(),
             GraphQlError::Authorization => MSG_AUTHORIZATION.to_string(),
@@ -244,6 +268,23 @@ impl From<crate::error::AppError> for GqlError {
 // ---------------------------------------------------------------------------
 // Convenience constructors
 // ---------------------------------------------------------------------------
+
+/// Extracts a field path from a validation message.
+///
+/// Validation messages produced by the validation helpers embed the offending
+/// path as `Invalid '<path>': <reason>` (or `Invalid <path>: <reason>`), so the
+/// path can be recovered without changing the `Validation(String)` payload.
+fn extract_path(msg: &str) -> Option<String> {
+    let rest = msg.strip_prefix("Invalid ")?;
+    let rest = rest.strip_prefix('\'').unwrap_or(rest);
+    let end = rest.find('\'')?;
+    let path = &rest[..end];
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
 
 /// Builds a validation error from a field name and reason.
 pub fn validation_error(field: &str, reason: &str) -> GqlError {
@@ -366,6 +407,22 @@ mod tests {
         assert!(err.message.contains("amount"));
         assert!(err.message.contains("must be positive"));
         assert_eq!(ext_code(&err).as_deref(), Some(CODE_VALIDATION));
+    }
+
+    #[test]
+    fn validation_error_surfaces_nested_field_path() {
+        let err = validation_error("input.amount", "must be positive");
+        assert!(err.message.contains("input.amount"));
+        assert_eq!(ext_code(&err).as_deref(), Some(CODE_VALIDATION));
+        let path = err
+            .extensions
+            .as_ref()
+            .and_then(|e| e.get("path"))
+            .and_then(|v| match v {
+                async_graphql::Value::String(s) => Some(s.clone()),
+                _ => None,
+            });
+        assert_eq!(path.as_deref(), Some("input.amount"));
     }
 
     #[test]

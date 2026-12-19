@@ -569,6 +569,62 @@ async fn test_search_no_next_cursor_on_last_page() {
 
 #[tokio::test]
 #[ignore = "Requires Docker for testcontainers"]
+async fn test_search_rejects_whitespace_only_query() {
+    let (base_url, pool, _container) = setup_test_app().await;
+    seed_test_data(&pool).await;
+
+    let client = reqwest::Client::new();
+
+    // Whitespace-only query should be rejected with 400 naming the `q` parameter
+    let res = client
+        .get(format!("{}/transactions/search", base_url))
+        .header("X-API-Key", TEST_API_KEY)
+        .query(&[("q", "   ")])
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let error: String = res.text().await.unwrap();
+    assert!(
+        error.contains("'q'") || error.contains("q parameter"),
+        "Error message should identify the 'q' parameter, got: {}",
+        error
+    );
+
+    // Empty query should also be rejected
+    let res = client
+        .get(format!("{}/transactions/search", base_url))
+        .header("X-API-Key", TEST_API_KEY)
+        .query(&[("q", "")])
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let error: String = res.text().await.unwrap();
+    assert!(
+        error.contains("'q'") || error.contains("q parameter"),
+        "Error message should identify the 'q' parameter, got: {}",
+        error
+    );
+
+    // A valid non-empty query should still succeed
+    let res = client
+        .get(format!("{}/transactions/search", base_url))
+        .header("X-API-Key", TEST_API_KEY)
+        .query(&[("q", "GABC1111111111")])
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), StatusCode::OK);
+    let response: serde_json::Value = res.json().await.unwrap();
+    assert!(response["results"].is_array());
+}
+
+#[tokio::test]
+#[ignore = "Requires Docker for testcontainers"]
 async fn test_search_ordering() {
     let (base_url, pool, _container) = setup_test_app().await;
     seed_test_data(&pool).await;
