@@ -369,6 +369,17 @@ impl AppError {
 
     /// Get the stable error code for this error
     /// These codes are stable and should never be renamed or reused
+    /// Returns `true` when the error is transient and the operation may succeed on retry.
+    ///
+    /// Permanent errors (validation, auth, not-found, bad request, conflict, etc.)
+    /// should not be retried.
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            AppError::DatabaseError(_) | AppError::Internal(_) | AppError::RedisError(_)
+        )
+    }
+
     pub fn code(&self) -> &'static str {
         match self {
             AppError::Database(_) => codes::DATABASE_001.0,

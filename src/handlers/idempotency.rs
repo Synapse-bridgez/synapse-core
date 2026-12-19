@@ -171,4 +171,17 @@ mod tests {
         let long_key = "a".repeat(256);
         assert_invalid(&long_key);
     }
+
+    #[test]
+    fn empty_whitespace_and_overlength_rejected_with_bad_request() {
+        // These must be rejected before any store lookup/write.
+        for key in ["", "   "] {
+            let err = validate_idempotency_key(key).unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("must not be empty"), "unexpected: {msg}");
+        }
+        let over = "x".repeat(256);
+        let err = validate_idempotency_key(&over).unwrap_err();
+        assert!(err.to_string().contains("maximum length"));
+    }
 }
