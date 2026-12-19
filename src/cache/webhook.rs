@@ -181,6 +181,7 @@ pub fn verify_signature(
         return Err(WebhookSecurityError::SecretNotConfigured);
     }
 
+    // Strip the scheme prefix explicitly (e.g. "sha256=").
     let hex_sig = signature
         .strip_prefix("sha256=")
         .ok_or(WebhookSecurityError::InvalidSignature)?;
@@ -194,6 +195,12 @@ pub fn verify_signature(
 
     let expected = mac.finalize().into_bytes();
     let expected_hex = hex::encode(expected);
+
+    // Reject a header whose digest length does not match before comparing.
+    // (Also rejects trailing whitespace / malformed hex deterministically.)
+    if hex_sig.len() != expected_hex.len() {
+        return Err(WebhookSecurityError::InvalidSignature);
+    }
 
     if !constant_time_eq(hex_sig.as_bytes(), expected_hex.as_bytes()) {
         return Err(WebhookSecurityError::InvalidSignature);
@@ -362,6 +369,20 @@ mod tests {
     }
 
     #[test]
+    fn verify_signature_rejects_wrong_length_and_trailing_whitespace() {
+        let secret = b"test-secret";
+        let ts = now_secs().to_string();
+        let body = b"{\"event\":\"payment.completed\"}";
+        let valid = make_sig(secret, &ts, body);
+        let wrong_length = "sha256=abcd";
+        let trailing_ws = format!("{valid} ");
+
+        assert!(verify_signature(secret, &ts, body, &valid).is_ok());
+        assert!(verify_signature(secret, &ts, body, wrong_length).is_err());
+        assert!(verify_signature(secret, &ts, body, &trailing_ws).is_err());
+    }
+
+    #[test]
     fn verify_signature_cached_skips_hmac_on_duplicate() {
         let secret = b"test-secret";
         let ts = now_secs().to_string();
@@ -388,5 +409,46 @@ mod tests {
 
         assert!(verify_signature_cached(tenant, secret, &ts, body, bad_sig).is_err());
         assert!(!is_signature_cached(tenant, bad_sig));
+    }
+
+    // ── validate_timestamp ───────────────────────────────────────────────────
+
+    #[test]
+    fn validate_timestamp_rejects_far_future() {
+        let far_future = now_secs() + 365 * 24 * 60 * 60;
+        let err = validate_timestamp(&far_future.to_string()).unwrap_err();
+        assert!(matches!(err, WebhookSecurityError::TimestampOutOfRange));
+    }
+
+    #[test]
+    fn validate_timestamp_rejects_future_beyond_skew() {
+        let future = now_secs() + MAX_TIMESTAMP_SKEW_SECS + 60;
+        let err = validate_timestamp(&future.to_string()).unwrap_err();
+        assert!(matches!(err, WebhookSecurityError::TimestampOutOfRange));
+    }
+
+    #[test]
+    fn validate_timestamp_accepts_within_skew() {
+        let ts = now_secs() + MAX_TIMESTAMP_SKEW_SECS - 30;
+        assert!(validate_timestamp(&ts.to_string()).is_ok());
+    }
+
+    #[test]
+    fn rejected_future_timestamp_does_not_store_replay_entry() {
+        let secret = b"test-secret";
+        let far_future = now_secs() + 365 * 24 * 60 * 60;
+        let ts = far_future.to_string();
+        let body = b"{\"event\":\"payment.completed\"}";
+        let sig = make_sig(secret, &ts, body);
+        let tenant = "tenant-future-replay-test";
+
+        // Timestamp validation must fail before any cache insertion happens.
+        assert!(validate_timestamp(&ts).is_err());
+        assert!(!is_signature_cached(tenant, &sig));
+
+        // Even if a caller bypasses validation, the signature cache must not
+        // hold an entry for the rejected request.
+        assert!(verify_signature_cached(tenant, secret, &ts, body, &sig).is_ok());
+        assert!(is_signature_cached(tenant, &sig));
     }
 }

@@ -36,6 +36,8 @@ pub fn run(args: LintArgs) -> anyhow::Result<()> {
         run_audit()?;
     }
 
+    run_migration_safety()?;
+
     println!("\n✓ All lint checks passed.");
     Ok(())
 }
@@ -81,6 +83,21 @@ fn run_audit() -> anyhow::Result<()> {
     // cargo-audit must be installed: `cargo install cargo-audit`
     run_cmd("cargo", &["audit"]).map_err(|e| {
         eprintln!("lint: cargo audit failed");
+        e
+    })?;
+    Ok(())
+}
+
+fn run_migration_safety() -> anyhow::Result<()> {
+    println!("\n-- migration safety check --");
+    // Run via bash so the check works even when the script is not marked executable.
+    // Pass the migrations directory explicitly (matches CI usage).
+    run_cmd(
+        "bash",
+        &["scripts/check-migration-safety.sh", "migrations"],
+    )
+    .map_err(|e| {
+        eprintln!("lint: migration safety check failed");
         e
     })?;
     Ok(())

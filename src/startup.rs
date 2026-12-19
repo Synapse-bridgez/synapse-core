@@ -246,6 +246,8 @@ mod tests {
             processor_max_batch: 500,
             processor_scaling_factor: 0.5,
             slow_query_threshold_ms: 500,
+            feature_flag_cache_ttl_secs: 30,
+            feature_flag_cache_max_entries: 1024,
             settlement_max_batch_size: 10_000,
             settlement_min_tx_count: 1,
         }

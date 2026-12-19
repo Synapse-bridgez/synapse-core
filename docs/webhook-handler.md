@@ -2,7 +2,9 @@
 
 ## Overview
 
-The webhook handler implements the `POST /callback/transaction` endpoint to receive fiat deposit events from the Stellar Anchor Platform.
+The webhook handler is implemented in `src/handlers/webhook.rs` (routed via
+`src/handlers/mod.rs`) and serves the `POST /callback/transaction` endpoint to
+receive fiat deposit events from the Stellar Anchor Platform.
 
 ## Endpoint
 

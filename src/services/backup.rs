@@ -134,9 +134,34 @@ impl BackupService {
 
         while let Some(entry) = entries.next_entry().await? {
             let path = entry.path();
-            if path.extension().and_then(|s| s.to_str()) == Some("meta") {
-                if let Ok(metadata) = self.load_metadata(&path).await {
-                    backups.push(metadata);
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+
+            if name.ends_with(".meta") {
+                // A checksum/metadata sidecar that cannot be read is a
+                // verification failure, not a file to skip. Propagate the
+                // underlying IO/parse error so callers surface it.
+                let metadata = self.load_metadata(&path).await?;
+                backups.push(metadata);
+                continue;
+            }
+
+            // A backup artifact with no checksum sidecar cannot be verified.
+            // Treat the missing checksum file as an error (names the path).
+            let is_backup_artifact = name.ends_with(".sql.gz")
+                || name.ends_with(".sql.gz.enc")
+                || (name.starts_with("backup_") && !name.ends_with(".tmp"));
+            if is_backup_artifact {
+                let meta_path = path.with_extension("meta");
+                if !meta_path.exists() {
+                    // Read the missing sidecar so the OS error is preserved.
+                    fs::read_to_string(&meta_path).await.with_context(|| {
+                        format!(
+                            "Failed to read metadata file {}",
+                            meta_path.display()
+                        )
+                    })?;
                 }
             }
         }

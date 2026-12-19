@@ -197,6 +197,8 @@ pub struct Config {
     pub processor_scaling_factor: f64,
     // Slow query logging
     pub slow_query_threshold_ms: u64,
+    pub feature_flag_cache_ttl_secs: u64,
+    pub feature_flag_cache_max_entries: usize,
     // Settlement batch limits
     pub settlement_max_batch_size: usize,
     pub settlement_min_tx_count: usize,
@@ -242,7 +244,6 @@ impl Config {
         if let Ok(backup_url) = env::var("BACKUP_DATABASE_URL") {
             validate_url_key("BACKUP_DATABASE_URL", &backup_url)?;
         }
-=======
 
         let use_vault = env::var("VAULT_ROLE_ID").is_ok() && env::var("VAULT_SECRET_ID").is_ok();
 
@@ -347,6 +348,62 @@ impl Config {
             slow_query_threshold_ms: parse_env("SLOW_QUERY_THRESHOLD_MS", "500")?,
             settlement_max_batch_size: parse_env("SETTLEMENT_MAX_BATCH_SIZE", "10000")?,
             settlement_min_tx_count: parse_env("SETTLEMENT_MIN_TX_COUNT", "1")?,
+            max_pending_queue: env::var("MAX_PENDING_QUEUE")
+                .unwrap_or_else(|_| "10000".to_string())
+                .parse()?,
+            db_min_connections: env::var("DB_MIN_CONNECTIONS")
+                .unwrap_or_else(|_| "5".to_string())
+                .parse()?,
+            db_max_connections: env::var("DB_MAX_CONNECTIONS")
+                .unwrap_or_else(|_| "50".to_string())
+                .parse()?,
+            db_statement_timeout_ms: env::var("DB_STATEMENT_TIMEOUT_MS")
+                .unwrap_or_else(|_| "30000".to_string())
+                .parse()?,
+            db_idle_timeout_secs: env::var("DB_IDLE_TIMEOUT_SECS")
+                .unwrap_or_else(|_| "600".to_string())
+                .parse()?,
+            db_long_running_statement_timeout_ms: env::var("DB_LONG_RUNNING_STATEMENT_TIMEOUT_MS")
+                .unwrap_or_else(|_| "300000".to_string())
+                .parse()?,
+            processor_workers: env::var("PROCESSOR_WORKERS")
+                .unwrap_or_else(|_| "4".to_string())
+                .parse()?,
+            processor_batch_size: env::var("PROCESSOR_BATCH_SIZE")
+                .unwrap_or_else(|_| "50".to_string())
+                .parse()?,
+            processor_poll_interval_ms: env::var("PROCESSOR_POLL_INTERVAL_MS")
+                .unwrap_or_else(|_| "1000".to_string())
+                .parse()?,
+            processor_min_batch: env::var("PROCESSOR_MIN_BATCH")
+                .unwrap_or_else(|_| "10".to_string())
+                .parse()?,
+            processor_max_batch: env::var("PROCESSOR_MAX_BATCH")
+                .unwrap_or_else(|_| "500".to_string())
+                .parse()?,
+            processor_scaling_factor: env::var("PROCESSOR_SCALING_FACTOR")
+                .unwrap_or_else(|_| "0.5".to_string())
+                .parse()?,
+            slow_query_threshold_ms: {
+                let raw = env::var("SLOW_QUERY_THRESHOLD_MS").unwrap_or_else(|_| "500".to_string());
+                crate::db::slow_query::SlowQueryLogger::new(raw.trim().parse::<u64>().map_err(|e| {
+                    anyhow::anyhow!("invalid SLOW_QUERY_THRESHOLD_MS={raw:?}: {e}")
+                })?)
+                .map_err(|e| anyhow::anyhow!(e))?
+                .threshold_ms()
+            },
+            settlement_max_batch_size: env::var("SETTLEMENT_MAX_BATCH_SIZE")
+                .unwrap_or_else(|_| "10000".to_string())
+                .parse()?,
+            settlement_min_tx_count: env::var("SETTLEMENT_MIN_TX_COUNT")
+                .unwrap_or_else(|_| "1".to_string())
+                .parse()?,
+            feature_flag_cache_ttl_secs: env::var("FEATURE_FLAG_CACHE_TTL_SECS")
+                .unwrap_or_else(|_| "30".to_string())
+                .parse()?,
+            feature_flag_cache_max_entries: env::var("FEATURE_FLAG_CACHE_MAX_ENTRIES")
+                .unwrap_or_else(|_| "1024".to_string())
+                .parse()?,
         })
     }
 }
