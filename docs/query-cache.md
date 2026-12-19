@@ -24,6 +24,9 @@ All `QueryCache` Redis operations validate keys, patterns, values, and TTLs via 
 1. **QueryCache Service** (`src/services/query_cache.rs`)
    - Redis-backed caching layer
    - Generic get/set operations with TTL support
+   - Cache reads return a shared handle (`Arc<T>`) rather than an owned,
+     deep-cloned value, so a cache hit is a cheap reference-count bump instead
+     of a full copy of the payload
    - Pattern-based and exact key invalidation
    - Atomic hit/miss metrics tracking
 
@@ -162,7 +165,7 @@ indexed under each table and removed from all related indexes when invalidated.
        │
        ▼
 ┌─────────────────┐
-│  Check Cache    │◄─── Hit: Return cached result
+│  Check Cache    │◄─── Hit: Return shared handle (Arc<T>)
 └──────┬──────────┘
        │ Miss
        ▼
@@ -180,6 +183,18 @@ indexed under each table and removed from all related indexes when invalidated.
 │  Return Result  │
 └─────────────────┘
 ```
+
+### Shared Handles on Read
+
+Cached values are stored and returned as `Arc<T>`. A cache hit clones only the
+`Arc` (an atomic reference-count increment), never the underlying payload, so
+hot read paths avoid a deep copy of the result set.
+
+Because the returned handle is shared, callers must treat the value as
+immutable: do not mutate through it, and clone the inner value explicitly if an
+owned copy is genuinely required. Invalidation and eviction semantics are
+unchanged — entries are still removed from the cache on write/eviction, and any
+handles already handed out simply remain valid until dropped.
 
 ### Invalidation Flow
 
@@ -225,6 +240,7 @@ Tests include:
 - Pattern-based invalidation
 - Configuration defaults
 - Tenant isolation (identical queries for different tenants get distinct entries)
+- Shared-handle reads (cache hits return an `Arc` pointing at the same value)
 
 ### Integration Tests
 
@@ -250,6 +266,10 @@ Redis memory usage scales with:
 - TTL configuration
 
 Typical memory per cached query: **1-10 KB**
+
+In-process, each cache hit shares the same `Arc` allocation rather than
+duplicating the payload, so concurrent readers of a hot entry add only a few
+bytes of reference-count overhead per handle.
 
 ### Invalidation Overhead
 
@@ -301,6 +321,7 @@ If seeing stale cached data:
 
 - Issue: #170 Database Query Result Caching Layer
 - Issue: #1646 Tenant-scoped query cache keys
+- Issue: #1826 Return shared handles from query cache reads
 - Dependencies: #3 (Database Setup), #64 (Redis Integration)
 - Implementation: `src/services/query_cache.rs`
 - Tests: `tests/query_cache_test.rs`
