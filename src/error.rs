@@ -333,6 +333,12 @@ pub enum AppError {
 
     #[error("Internal error: {0}")]
     Anyhow(#[from] anyhow::Error),
+
+    /// A configuration value was rejected during startup validation. Carries
+    /// the offending config key name and the reason it was rejected — never
+    /// the value itself, so secrets cannot leak into logs.
+    #[error("Invalid configuration for {key}: {reason}")]
+    ConfigValidation { key: String, reason: String },
 }
 
 impl AppError {
@@ -364,6 +370,7 @@ impl AppError {
             AppError::Redis(_) => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::CircuitBreakerOpen(_) => StatusCode::SERVICE_UNAVAILABLE,
             AppError::Anyhow(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::ConfigValidation { .. } => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 
@@ -397,6 +404,7 @@ impl AppError {
             AppError::Redis(_) => codes::REDIS_001.0,
             AppError::CircuitBreakerOpen(_) => codes::CIRCUIT_BREAKER_001.0,
             AppError::Anyhow(_) => codes::INTERNAL_001.0,
+            AppError::ConfigValidation { .. } => codes::INTERNAL_001.0,
         }
     }
 }
@@ -458,6 +466,10 @@ impl IntoResponse for AppError {
             AppError::Anyhow(e) => {
                 tracing::error!(cause = %e, "AppError::Anyhow: redacting raw cause from client response");
                 Some("An internal error occurred".to_string())
+            }
+            AppError::ConfigValidation { key, reason } => {
+                tracing::error!(config_key = %key, reason = %reason, "AppError::ConfigValidation: configuration rejected");
+                Some("A configuration error occurred".to_string())
             }
             _ => None,
         };
@@ -690,6 +702,10 @@ mod tests {
             AppError::AuthenticationFailed("x".to_string()),
             AppError::InsufficientPermissions("x".to_string()),
             AppError::Anyhow(anyhow::anyhow!("x")),
+            AppError::ConfigValidation {
+                key: "DATABASE_URL".to_string(),
+                reason: "x".to_string(),
+            },
         ];
         for variant in variants {
             let code = variant.code();
@@ -762,6 +778,21 @@ mod tests {
     fn test_other_sqlx_errors_still_map_to_database_variant() {
         let error: AppError = sqlx::Error::PoolClosed.into();
         assert!(matches!(error, AppError::Database(_)));
+        assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[test]
+    fn test_config_validation_error_names_key_and_reason() {
+        let error = AppError::ConfigValidation {
+            key: "DATABASE_URL".to_string(),
+            reason: "must be a valid postgres:// URL".to_string(),
+        };
+        let msg = error.to_string();
+        assert!(msg.contains("DATABASE_URL"), "message missing key: {msg}");
+        assert!(
+            msg.contains("must be a valid postgres:// URL"),
+            "message missing reason: {msg}"
+        );
         assert_eq!(error.status_code(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 

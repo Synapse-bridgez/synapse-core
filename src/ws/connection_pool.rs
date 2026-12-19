@@ -42,7 +42,7 @@
 //! assert_eq!(pool.active_connections(), 0);
 //! ```
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// Configuration for a [`ConnectionPool`].
@@ -122,6 +122,7 @@ impl ConnectionPool {
         self.active_connections.fetch_add(1, Ordering::Relaxed);
         Ok(ConnectionPermit {
             active_connections: Arc::clone(&self.active_connections),
+            released: AtomicBool::new(false),
         })
     }
 
@@ -167,6 +168,20 @@ impl ConnectionPool {
 /// one logical connection.
 pub struct ConnectionPermit {
     active_connections: Arc<AtomicUsize>,
+    released: AtomicBool,
+}
+
+impl ConnectionPermit {
+    /// Releases the permit back to the pool, decrementing the active-connection
+    /// gauge.
+    ///
+    /// This is idempotent: the gauge is decremented at most once per permit,
+    /// even if both an explicit clean-close path and the drop guard run.
+    fn release(&self) {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            self.active_connections.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
 }
 
 impl Drop for ConnectionPermit {
@@ -174,9 +189,11 @@ impl Drop for ConnectionPermit {
     ///
     /// Uses `fetch_sub` with `Relaxed` ordering, which is safe because the
     /// increment in [`ConnectionPool::acquire`] uses the same ordering and
-    /// both sides are sequenced within a single task.
+    /// both sides are sequenced within a single task.  The decrement is
+    /// guarded by an idempotent flag so it runs exactly once on every exit
+    /// path, including abnormal disconnects where no close frame is received.
     fn drop(&mut self) {
-        self.active_connections.fetch_sub(1, Ordering::Relaxed);
+        self.release();
     }
 }
 
@@ -265,5 +282,44 @@ mod tests {
         let config = PoolConfig::default();
         assert_eq!(config.max_connections, 1000);
         assert_eq!(config.min_connections, 10);
+    }
+
+    #[test]
+    fn test_gauge_decremented_on_abnormal_disconnect() {
+        let config = PoolConfig {
+            max_connections: 5,
+            min_connections: 1,
+        };
+        let pool = ConnectionPool::new(config);
+        let baseline = pool.active_connections();
+
+        // Register a connection, then drop the permit without any clean-close
+        // path (simulating a client that disconnects without a close frame).
+        let permit = pool.acquire().unwrap();
+        assert_eq!(pool.active_connections(), baseline + 1);
+        drop(permit);
+
+        assert_eq!(pool.active_connections(), baseline);
+    }
+
+    #[test]
+    fn test_gauge_decremented_exactly_once() {
+        let config = PoolConfig {
+            max_connections: 5,
+            min_connections: 1,
+        };
+        let pool = ConnectionPool::new(config);
+        let baseline = pool.active_connections();
+
+        let permit = pool.acquire().unwrap();
+        assert_eq!(pool.active_connections(), baseline + 1);
+
+        // Simulate a clean-close path releasing the permit, followed by the
+        // drop guard running as well.
+        permit.release();
+        assert_eq!(pool.active_connections(), baseline);
+        drop(permit);
+
+        assert_eq!(pool.active_connections(), baseline);
     }
 }
