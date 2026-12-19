@@ -10,6 +10,21 @@ use tower::{Layer, Service};
 
 use crate::config::AllowedIps;
 
+/// Parse a list of CIDR strings into `IpNet` values.
+///
+/// Returns an error naming the offending entry when any entry is malformed,
+/// instead of silently dropping it.
+pub fn parse_cidrs(entries: &[String]) -> Result<Vec<ipnet::IpNet>, String> {
+    entries
+        .iter()
+        .map(|entry| {
+            entry
+                .parse::<ipnet::IpNet>()
+                .map_err(|err| format!("invalid CIDR entry '{entry}': {err}"))
+        })
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 pub struct IpFilterLayer {
     allowed_ips: AllowedIps,
@@ -193,6 +208,23 @@ mod tests {
             extract_from_x_forwarded_for(&headers, 1),
             Some("2001:db8::1".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn parse_cidrs_rejects_malformed_entry_and_names_it() {
+        let entries = vec!["203.0.113.0/24".to_string(), "10.0.0.0/33".to_string()];
+        let err = parse_cidrs(&entries).expect_err("malformed CIDR must be rejected");
+        assert!(
+            err.contains("10.0.0.0/33"),
+            "error should name the offending entry, got: {err}"
+        );
+    }
+
+    #[test]
+    fn parse_cidrs_accepts_valid_entries() {
+        let entries = vec!["203.0.113.0/24".to_string(), "2001:db8::/32".to_string()];
+        let parsed = parse_cidrs(&entries).expect("valid CIDRs should parse");
+        assert_eq!(parsed.len(), 2);
     }
 
     #[test]
