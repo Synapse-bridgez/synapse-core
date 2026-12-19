@@ -145,7 +145,7 @@ sqlx migrate revert
 
 ### Code Quality Checks
 
-Before pushing any code, you **must** run and pass all four checks:
+Before pushing any code, you **must** run and pass all five checks:
 
 ```bash
 # 1. Format check
@@ -159,7 +159,12 @@ cargo build
 
 # 4. Test check
 cargo test
+
+# 5. Migration safety check
+./scripts/check-migration-safety.sh
 ```
+
+The migration safety check ensures migrations are compatible with blue-green deployments. See [docs/migration-safety.md](docs/migration-safety.md) for details.
 
 **Auto-fix formatting:**
 
