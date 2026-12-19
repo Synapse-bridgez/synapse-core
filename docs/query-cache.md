@@ -132,6 +132,12 @@ given tenant only clears that tenant's entries:
 3. **Asset stats** - `query:{tenant}:asset_stats`
 4. **Asset total** - `query:{tenant}:asset_total:{asset_code}` (specific asset)
 
+For table-driven invalidation, `QueryCache` maintains a per-table index
+(`table -> cache keys`) alongside the in-memory LRU. `invalidate_by_table(table)`
+looks up only the keys registered for that table and invalidates them, instead
+of scanning every cached entry. When an entry references multiple tables, it is
+indexed under each table and removed from all related indexes when invalidated.
+
 ### Write Operations with Invalidation
 
 | Operation | Location | Invalidates |
