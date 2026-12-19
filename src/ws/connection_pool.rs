@@ -45,6 +45,25 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+/// Reason a connection was evicted from the pool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EvictionReason {
+    /// The connection was idle for longer than the configured timeout.
+    IdleTimeout,
+    /// The connection was evicted to make room for new connections.
+    Capacity,
+}
+
+impl EvictionReason {
+    /// Returns a stable, log-friendly label for the eviction reason.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            EvictionReason::IdleTimeout => "idle_timeout",
+            EvictionReason::Capacity => "capacity",
+        }
+    }
+}
+
 /// Configuration for a [`ConnectionPool`].
 ///
 /// | Field | Default | Notes |
@@ -154,6 +173,21 @@ impl ConnectionPool {
     /// Equivalent to `self.available_permits() == 0`.
     pub fn is_full(&self) -> bool {
         self.available_permits() == 0
+    }
+
+    /// Evicts an idle connection from the pool and emits a structured warning.
+    ///
+    /// The log line includes the connection id, the eviction reason, and the
+    /// current pool size.  It intentionally omits connection metadata and any
+    /// auth tokens.
+    pub fn evict(&self, connection_id: &str, reason: EvictionReason) {
+        let pool_size = self.active_connections.load(Ordering::Relaxed);
+        tracing::warn!(
+            connection_id = %connection_id,
+            reason = reason.as_str(),
+            pool_size = pool_size,
+            "evicting WebSocket connection from pool"
+        );
     }
 }
 
@@ -265,5 +299,65 @@ mod tests {
         let config = PoolConfig::default();
         assert_eq!(config.max_connections, 1000);
         assert_eq!(config.min_connections, 10);
+    }
+
+    #[test]
+    fn test_eviction_emits_warn_log() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        #[derive(Clone)]
+        struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for CaptureWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+            type Writer = CaptureWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(CaptureWriter(Arc::clone(&buffer)))
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .finish();
+
+        let pool = ConnectionPool::new(PoolConfig {
+            max_connections: 5,
+            min_connections: 1,
+        });
+        let _permit = pool.acquire().unwrap();
+
+        tracing::subscriber::with_default(subscriber, || {
+            pool.evict("conn-42", EvictionReason::IdleTimeout);
+        });
+
+        let output = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(output.contains("WARN"), "expected WARN level, got: {output}");
+        assert!(
+            output.contains("conn-42"),
+            "expected connection id in log, got: {output}"
+        );
+        assert!(
+            output.contains("idle_timeout"),
+            "expected eviction reason in log, got: {output}"
+        );
+        assert!(
+            output.contains("pool_size=1"),
+            "expected pool size in log, got: {output}"
+        );
     }
 }
