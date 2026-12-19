@@ -30,6 +30,9 @@ This runbook provides step-by-step procedures for operating and maintaining the 
 - [Setup Guide](setup.md)
 - [Database Failover](database_failover.md)
 - [Disaster Recovery](disaster-recovery.md)
+- [API Reference](api-reference.md) — full list of current routes and endpoints
+
+> **Note:** All endpoint paths in this runbook are verified against the router wiring in `src/handlers/admin/mod.rs` and `src/health.rs`. For the complete, authoritative route list, see [docs/api-reference.md](api-reference.md).
 
 ---
 
@@ -40,6 +43,9 @@ This runbook provides step-by-step procedures for operating and maintaining the 
 ```bash
 # Check application health
 curl http://localhost:3000/health | jq
+
+# Check readiness (database + Redis connectivity)
+curl http://localhost:3000/ready | jq
 
 # Expected response:
 # {
@@ -534,7 +540,7 @@ curl http://localhost:3000/health | jq
 grep "ERROR\|WARN" /var/log/synapse-core/app.log | tail -50
 
 # Check DLQ entries
-curl http://localhost:3000/dlq | jq '.count'
+curl http://localhost:3000/admin/dlq | jq '.count'
 ```
 
 #### 2. Monitor Key Metrics
@@ -548,11 +554,11 @@ curl http://localhost:3000/dlq | jq '.count'
 #### 1. Review DLQ Entries
 ```bash
 # List DLQ entries
-curl http://localhost:3000/dlq | jq
+curl http://localhost:3000/admin/dlq | jq
 
 # Investigate error reasons
 # Requeue if transient errors resolved
-curl -X POST http://localhost:3000/dlq/{id}/requeue
+curl -X POST http://localhost:3000/admin/dlq/{id}/requeue
 ```
 
 #### 2. Database Performance Review
@@ -819,10 +825,10 @@ LIMIT 10;
 **Diagnosis:**
 ```bash
 # Check DLQ entries
-curl http://localhost:3000/dlq | jq
+curl http://localhost:3000/admin/dlq | jq
 
 # Group by error reason
-curl http://localhost:3000/dlq | jq '.dlq_entries | group_by(.error_reason) | map({error: .[0].error_reason, count: length})'
+curl http://localhost:3000/admin/dlq | jq '.dlq_entries | group_by(.error_reason) | map({error: .[0].error_reason, count: length})'
 ```
 
 **Resolution:**
@@ -830,7 +836,7 @@ curl http://localhost:3000/dlq | jq '.dlq_entries | group_by(.error_reason) | ma
 2. Fix underlying issues (e.g., validation, Horizon API)
 3. Requeue entries after fixes
    ```bash
-   curl -X POST http://localhost:3000/dlq/{id}/requeue
+   curl -X POST http://localhost:3000/admin/dlq/{id}/requeue
    ```
 
 4. Monitor for recurrence
@@ -882,6 +888,9 @@ systemctl start synapse-core
 # Check health
 curl http://localhost:3000/health
 
+# Check readiness
+curl http://localhost:3000/ready
+
 # Check logs
 journalctl -u synapse-core -f
 
@@ -904,6 +913,7 @@ docker-compose up -d
 # Verify health
 docker-compose ps
 curl http://localhost:3000/health
+curl http://localhost:3000/ready
 ```
 
 ### Rollback Procedure
@@ -924,6 +934,7 @@ systemctl start synapse-core
 
 # Verify health
 curl http://localhost:3000/health
+curl http://localhost:3000/ready
 ```
 
 ### Database Migration Deployment
@@ -1063,6 +1074,7 @@ aws s3 cp backup_$(date +%Y%m%d_%H%M%S).sql.gz s3://synapse-backups/
 6. Verify health
    ```bash
    curl http://localhost:3000/health
+   curl http://localhost:3000/ready
    ```
 
 #### Partial Table Recovery
