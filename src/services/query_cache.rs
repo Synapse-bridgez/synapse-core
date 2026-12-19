@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 /// capacity happens to push them out.
 #[derive(Clone)]
 struct CacheEntry {
-    value: String,
+    value: Arc<String>,
     expires_at: Instant,
 }
 
@@ -179,7 +179,7 @@ impl QueryCache {
     pub async fn get<T: DeserializeOwned + Send>(
         &self,
         key: &str,
-    ) -> Result<Option<T>, redis::RedisError> {
+    ) -> Result<Option<Arc<T>>, redis::RedisError> {
         self.get_timed(key, &mut crate::db::slow_query::QueryTimer::new())
             .await
     }
@@ -194,7 +194,7 @@ impl QueryCache {
         &self,
         key: &str,
         timer: &mut crate::db::slow_query::QueryTimer,
-    ) -> Result<Option<T>, redis::RedisError> {
+    ) -> Result<Option<Arc<T>>, redis::RedisError> {
         CacheValidator::validate_key(key).map_err(cache_validation_error)?;
 
         // Try in-memory cache first. An entry past its `expires_at` is treated
@@ -204,9 +204,13 @@ impl QueryCache {
             if let Some(entry) = lru.get(key) {
                 if entry.expires_at > Instant::now() {
                     self.memory_hits.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(value) = serde_json::from_str::<T>(&entry.value) {
+                    // The cached payload is stored as a shared `Arc<String>`;
+                    // cloning it is a cheap refcount bump rather than a deep
+                    // copy of the serialized value.
+                    let payload = Arc::clone(&entry.value);
+                    if let Ok(value) = serde_json::from_str::<T>(&payload) {
                         // Cache hit: the timer is never started.
-                        return Ok(Some(value));
+                        return Ok(Some(Arc::new(value)));
                     }
                 } else {
                     lru.pop(key);
@@ -234,18 +238,20 @@ impl QueryCache {
                 match value {
                     Some(v) => {
                         hits.fetch_add(1, Ordering::Relaxed);
-                        // Populate in-memory cache
+                        // Populate in-memory cache with a shared handle so
+                        // subsequent reads do not deep-clone the payload.
+                        let shared = Arc::new(v);
                         {
                             let mut lru_cache = lru.lock().unwrap();
                             lru_cache.put(
                                 key.clone(),
                                 CacheEntry {
-                                    value: v.clone(),
+                                    value: Arc::clone(&shared),
                                     expires_at: Instant::now() + memory_ttl,
                                 },
                             );
                         }
-                        Ok(Some(v))
+                        Ok(Some(shared))
                     }
                     None => {
                         misses.fetch_add(1, Ordering::Relaxed);
@@ -267,7 +273,10 @@ impl QueryCache {
             timer.start();
         }
 
-        Ok(result)
+        match result {
+            Some(raw) => Ok(Some(Arc::new(serde_json::from_str::<T>(&raw)?))),
+            None => Ok(None),
+        }
     }
 
     /// Tenant-scoped read. The tenant id is folded into the key so tenants
@@ -276,7 +285,7 @@ impl QueryCache {
         &self,
         tenant_id: &str,
         key: &str,
-    ) -> Result<Option<T>, redis::RedisError> {
+    ) -> Result<Option<Arc<T>>, redis::RedisError> {
         let scoped = tenant_scoped_key(tenant_id, key);
         self.get(&scoped).await
     }
