@@ -250,6 +250,8 @@ The dev compose file mounts source code as volumes and uses `cargo-watch` to reb
 docker compose -f docker-compose.dev.yml up
 ```
 
+On the first run, the app container waits for the Postgres healthcheck (`pg_isready`) to pass before starting, so you won't hit a connection error while the database is still initializing.
+
 This starts:
 
 | Service  | Container              | Port  | Description                          |
