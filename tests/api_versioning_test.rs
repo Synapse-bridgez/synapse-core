@@ -121,4 +121,26 @@ async fn test_api_versioning_headers() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED);
     assert!(res.headers().contains_key("Deprecation"));
+
+    // 4. Test unsupported version is rejected with a 4xx listing supported versions
+    let res = client
+        .get(format!("{}/v3/health", base_url))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_client_error());
+    let body = res.text().await.unwrap();
+    assert!(
+        body.contains("v1") && body.contains("v2"),
+        "expected supported versions in error body, got: {}",
+        body
+    );
+
+    // 5. Test requests without a version segment keep current behaviour
+    let res = client
+        .get(format!("{}/health", base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
 }
