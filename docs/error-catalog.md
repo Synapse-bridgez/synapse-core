@@ -222,6 +222,16 @@ This error catalog is version 1.1.0. API consumers can retrieve the latest versi
 - 1.1.0 - Reconciled catalog with `src/error.rs`, `src/auth/error.rs`, `src/graphql/error.rs`, and `src/security/error.rs` (added circuit breaker/security sections, pool timeout and circuit breaker variants, auth-module code notes, GraphQL mapping).
 - 1.0.0 - Initial error catalog with 19 error codes
 
+## Stellar / Horizon Client Errors
+
+`StellarError` (defined in `src/stellar/client.rs` and re-exported from `src/stellar/mod.rs`) is returned by the Stellar/Horizon client. When Horizon responds with a non-success HTTP status, the error carries the HTTP status code and a truncated copy of the response body (at most 512 bytes) so operators can distinguish, for example, a `429` rate limit from a `503` outage. The full body is never logged at info level.
+
+| Variant | Context | Cause |
+|---------|---------|-------|
+| `StellarError::Http { status, body }` | HTTP status code and truncated response body (max 512 bytes) | Horizon returned a non-2xx response. |
+| `StellarError::Request(String)` | Transport error message | The request could not be sent or the response could not be read. |
+| `StellarError::Parse(String)` | Parse error message | The Horizon response body could not be decoded. |
+
 ## Retrying 429 responses
 
 `utils::retry::retry_http_with_backoff` retries `429` and `5xx` responses. When the response carries a `Retry-After` header (a number of seconds, or an HTTP date), the helper sleeps for that long instead of its computed backoff, capped at `MAX_BACKOFF` (10 seconds). A date already in the past means no wait. Without the header the exponential backoff with jitter applies. The retry count and the set of retryable statuses are unchanged by the header.

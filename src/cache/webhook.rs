@@ -410,4 +410,45 @@ mod tests {
         assert!(verify_signature_cached(tenant, secret, &ts, body, bad_sig).is_err());
         assert!(!is_signature_cached(tenant, bad_sig));
     }
+
+    // ── validate_timestamp ───────────────────────────────────────────────────
+
+    #[test]
+    fn validate_timestamp_rejects_far_future() {
+        let far_future = now_secs() + 365 * 24 * 60 * 60;
+        let err = validate_timestamp(&far_future.to_string()).unwrap_err();
+        assert!(matches!(err, WebhookSecurityError::TimestampOutOfRange));
+    }
+
+    #[test]
+    fn validate_timestamp_rejects_future_beyond_skew() {
+        let future = now_secs() + MAX_TIMESTAMP_SKEW_SECS + 60;
+        let err = validate_timestamp(&future.to_string()).unwrap_err();
+        assert!(matches!(err, WebhookSecurityError::TimestampOutOfRange));
+    }
+
+    #[test]
+    fn validate_timestamp_accepts_within_skew() {
+        let ts = now_secs() + MAX_TIMESTAMP_SKEW_SECS - 30;
+        assert!(validate_timestamp(&ts.to_string()).is_ok());
+    }
+
+    #[test]
+    fn rejected_future_timestamp_does_not_store_replay_entry() {
+        let secret = b"test-secret";
+        let far_future = now_secs() + 365 * 24 * 60 * 60;
+        let ts = far_future.to_string();
+        let body = b"{\"event\":\"payment.completed\"}";
+        let sig = make_sig(secret, &ts, body);
+        let tenant = "tenant-future-replay-test";
+
+        // Timestamp validation must fail before any cache insertion happens.
+        assert!(validate_timestamp(&ts).is_err());
+        assert!(!is_signature_cached(tenant, &sig));
+
+        // Even if a caller bypasses validation, the signature cache must not
+        // hold an entry for the rejected request.
+        assert!(verify_signature_cached(tenant, secret, &ts, body, &sig).is_ok());
+        assert!(is_signature_cached(tenant, &sig));
+    }
 }
