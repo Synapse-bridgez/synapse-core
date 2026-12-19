@@ -335,7 +335,11 @@ async fn serve(
     tracing::info!("WebSocket broadcast channel initialized");
 
     // Initialize feature flags service
-    let feature_flags = FeatureFlagService::new(pool.clone());
+    let feature_flags = FeatureFlagService::new_with_cache(
+        pool.clone(),
+        std::time::Duration::from_secs(config.feature_flag_cache_ttl_secs),
+        config.feature_flag_cache_max_entries,
+    );
     tracing::info!("Feature flags service initialized");
 
     // Initialize secrets store and start rotation task (if Vault is configured).
