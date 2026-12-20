@@ -23,6 +23,19 @@ const BASE_DELAY_SECS: i64 = 10;
 const CLAIM_TIMEOUT_SECS: i64 = 300;
 /// Maximum number of response-body bytes included in a failure log line.
 const MAX_LOGGED_RESPONSE_BODY_BYTES: usize = 512;
+
+fn redacted_target(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(mut parsed) => {
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            let host = parsed.host_str().unwrap_or_default();
+            let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+            format!("{}://{}{}{}", parsed.scheme(), host, port, parsed.path())
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
+}
 /// Circuit breaker: consecutive failures before tripping open.
 const CB_FAILURE_THRESHOLD: u32 = 3;
 /// Circuit breaker: seconds before an open breaker transitions to half-open.
@@ -325,8 +338,13 @@ impl WebhookDispatcher {
                         .attempt_delivery_with_endpoint(&delivery, &endpoint_map)
                         .await
                     {
+                        let target = endpoint_map
+                            .get(&delivery.endpoint_id)
+                            .map(|ep| redacted_target(&ep.url))
+                            .unwrap_or_default();
                         tracing::error!(
                             delivery_id = %delivery.id,
+                            target = %target,
                             "Webhook delivery attempt error: {e}"
                         );
                     }
@@ -1329,6 +1347,17 @@ fn sign_payload(secret: &str, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redacted_target_strips_query_and_keeps_host_path() {
+        let target = redacted_target("https://example.com/hooks/notify?token=secret&sig=abc#frag");
+        assert_eq!(target, "https://example.com/hooks/notify");
+        assert!(target.contains("example.com"));
+        assert!(target.contains("/hooks/notify"));
+        assert!(!target.contains("token=secret"));
+        assert!(!target.contains("sig=abc"));
+        assert!(!target.contains('#'));
+    }
 
     #[test]
     fn test_v1_signature_includes_timestamp() {

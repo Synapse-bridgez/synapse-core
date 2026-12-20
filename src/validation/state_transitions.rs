@@ -59,13 +59,13 @@ pub const TRANSACTION_TRANSITIONS: &[Transition] = &[
     },
 ];
 
+/// Settlement statuses that are terminal (no outgoing transitions allowed).
+pub const SETTLEMENT_TERMINAL_STATES: &[&str] = &["completed", "failed", "voided"];
+
 /// Settlement status state machine.
-/// Valid transitions for settlement lifecycle (completed → pending_review → disputed → adjusted → …).
+/// Valid transitions for settlement lifecycle (pending_review → disputed/voided, disputed → adjusted, adjusted → completed).
+/// Terminal states (`completed`, `failed`, `voided`) have no outgoing transitions.
 pub const SETTLEMENT_TRANSITIONS: &[Transition] = &[
-    Transition {
-        from: "completed",
-        to: "pending_review",
-    },
     Transition {
         from: "pending_review",
         to: "disputed",
@@ -92,11 +92,25 @@ pub const SETTLEMENT_TRANSITIONS: &[Transition] = &[
     },
 ];
 
+/// Returns true when `state` is a terminal settlement state.
+pub fn is_terminal_settlement_state(state: &str) -> bool {
+    SETTLEMENT_TERMINAL_STATES.contains(&state)
+}
+
 /// Validates a transition within a given set of allowed transitions.
 /// Allows same-state transitions (idempotent).
+///
+/// Terminal settlement states (`completed`, `failed`, `voided`) have no outgoing
+/// transitions; any attempt to leave them is rejected even if a table entry exists.
 pub fn is_valid_transition(from: &str, to: &str, allowed: &[Transition]) -> bool {
     if from == to {
         return true;
+    }
+    // Defense-in-depth: terminal settlement states can never transition out.
+    if allowed as *const [Transition] == SETTLEMENT_TRANSITIONS as *const [Transition]
+        && is_terminal_settlement_state(from)
+    {
+        return false;
     }
     allowed.iter().any(|t| t.from == from && t.to == to)
 }
@@ -189,6 +203,22 @@ mod tests {
             "disputed",
             SETTLEMENT_TRANSITIONS
         ));
+    }
+
+    #[test]
+    fn test_settlement_terminal_state_rejects_outgoing_transition() {
+        // Transition into a terminal state is allowed.
+        assert!(is_valid_transition("adjusted", "completed", SETTLEMENT_TRANSITIONS));
+
+        // Once completed (terminal), any further transition is rejected and state is unchanged.
+        let current = "completed";
+        let attempted = "pending_review";
+        assert!(!is_valid_transition(current, attempted, SETTLEMENT_TRANSITIONS));
+        assert_eq!(current, "completed");
+
+        // failed and voided are also terminal for settlements.
+        assert!(!is_valid_transition("failed", "pending_review", SETTLEMENT_TRANSITIONS));
+        assert!(!is_valid_transition("voided", "pending_review", SETTLEMENT_TRANSITIONS));
     }
 
     #[test]

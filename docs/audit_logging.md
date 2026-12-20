@@ -225,42 +225,26 @@ for (id, entity_id, entity_type, action, old_val, new_val, actor, timestamp) in 
 }
 ```
 
-### Querying the Partitioned Table
+## Batched audit log writes
 
-Queries run against the `audit_logs` parent table and are pruned to the relevant monthly partitions when `created_at` is filtered:
+For non-transactional audit write paths that do not need to participate in a
+business-entity transaction, `src/db/audit.rs` provides `AuditLogBatcher`.
 
-```sql
--- Full audit trail for one entity, newest first
-SELECT id, entity_id, entity_type, action, old_val, new_val, actor, timestamp, created_at
-FROM audit_logs
-WHERE entity_id = '550e8400-e29b-41d4-a716-446655440000'
-ORDER BY timestamp DESC
-LIMIT 20;
+- **Buffering:** records are queued in memory and flushed as a batch.
+- **Size trigger:** when the buffer reaches `DEFAULT_AUDIT_BATCH_SIZE` (100),
+  the batcher flushes automatically.
+- **Time trigger:** the application spawns a periodic flush loop using
+  `audit_flush_interval()` (default 5 seconds, configurable via
+  `AUDIT_LOG_FLUSH_INTERVAL_SECS`).
+- **Single connection/transaction per flush:** `PgAuditLogSink::write_batch`
+  opens one database transaction and writes the whole batch before committing.
+- **Failure behavior:** if a flush fails, the batch is restored to the buffer
+  and the error is returned to the caller; records are not dropped silently.
+- **Shutdown:** the application flushes the batcher during graceful shutdown so
+  buffered records are not lost when the process exits.
 
--- Keyset pagination: pass the (timestamp, id) of the last row of the previous page
-SELECT id, entity_id, entity_type, action, old_val, new_val, actor, timestamp, created_at
-FROM audit_logs
-WHERE entity_id = '550e8400-e29b-41d4-a716-446655440000'
-  AND (timestamp, id) < ('2026-02-20T12:00:00Z', '550e8400-e29b-41d4-a716-446655440001')
-ORDER BY timestamp DESC, id DESC
-LIMIT 20;
-
--- Partition-pruned range query for a reporting window
-SELECT entity_type, action, COUNT(*)
-FROM audit_logs
-WHERE created_at >= '2026-02-01T00:00:00Z'
-  AND created_at <  '2026-03-01T00:00:00Z'
-GROUP BY entity_type, action;
-
--- Inspect the monthly partitions and their bounds
-SELECT child.relname AS partition, pg_get_expr(child.relpartbound, child.oid) AS bounds
-FROM pg_inherits
-JOIN pg_class parent ON parent.oid = pg_inherits.inhparent
-JOIN pg_class child ON child.oid = pg_inherits.inhrelid
-WHERE parent.relname = 'audit_logs'
-ORDER BY child.relname;
-```
-=======
+Transactional audit writes that must commit atomically with business changes
+continue to use `AuditLog::log()` with the caller's SQL transaction.
 
 ## Retention and archival
 
