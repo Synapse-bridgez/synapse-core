@@ -13,7 +13,7 @@ set -euo pipefail
 HANDLER_FILE="src/handlers/graphql.rs"
 
 if [[ ! -f "$HANDLER_FILE" ]]; then
-  echo "::error file=$HANDLER_FILE::GraphQL handler file not found"
+  echo "::error file=$HANDLER_FILE::GraphQL handler file not found: $HANDLER_FILE"
   exit 1
 fi
 

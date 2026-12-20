@@ -171,3 +171,131 @@ async fn test_replay_updates_status() {
     let updated_tx = queries::get_transaction(&pool, inserted.id).await.unwrap();
     assert_eq!(updated_tx.status, "pending");
 }
+
+#[tokio::test]
+#[ignore = "Requires Docker for testcontainers"]
+async fn test_replay_narrow_window_returns_only_in_window() {
+    let (pool, _container) = setup().await;
+
+    let tenant_id = "tenant-narrow-window";
+
+    // Insert three deliveries: one before the window, one inside, one after.
+    let before = sqlx::query_scalar::<_, uuid::Uuid>(
+        r#"
+        INSERT INTO webhook_deliveries
+        (tenant_id, transaction_id, payload, status, attempt_count, created_at)
+        VALUES ($1, $2, '{}'::jsonb, 'failed', 1, NOW() - INTERVAL '2 days')
+        RETURNING id
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(uuid::Uuid::new_v4())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let inside = sqlx::query_scalar::<_, uuid::Uuid>(
+        r#"
+        INSERT INTO webhook_deliveries
+        (tenant_id, transaction_id, payload, status, attempt_count, created_at)
+        VALUES ($1, $2, '{}'::jsonb, 'failed', 1, NOW() - INTERVAL '1 hour')
+        RETURNING id
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(uuid::Uuid::new_v4())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let after = sqlx::query_scalar::<_, uuid::Uuid>(
+        r#"
+        INSERT INTO webhook_deliveries
+        (tenant_id, transaction_id, payload, status, attempt_count, created_at)
+        VALUES ($1, $2, '{}'::jsonb, 'failed', 1, NOW())
+        RETURNING id
+        "#,
+    )
+    .bind(tenant_id)
+    .bind(uuid::Uuid::new_v4())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let from = chrono::Utc::now() - chrono::Duration::hours(6);
+    let to = chrono::Utc::now() - chrono::Duration::minutes(30);
+
+    let deliveries = synapse_core::db::webhook::list_deliveries_for_replay(
+        &pool,
+        tenant_id,
+        Some(from),
+        Some(to),
+        Some("failed"),
+        100,
+    )
+    .await
+    .unwrap();
+
+    let ids: Vec<uuid::Uuid> = deliveries.iter().map(|d| d.id).collect();
+    assert!(ids.contains(&inside), "delivery inside window must be returned");
+    assert!(!ids.contains(&before), "delivery before window must be excluded");
+    assert!(!ids.contains(&after), "delivery after window must be excluded");
+}
+
+#[tokio::test]
+#[ignore = "Requires Docker for testcontainers"]
+async fn test_replay_limit_enforced_and_truncation_reported() {
+    let (pool, _container) = setup().await;
+
+    let tenant_id = "tenant-limit";
+
+    // Insert 5 failed deliveries inside the window.
+    for _ in 0..5 {
+        sqlx::query(
+            r#"
+            INSERT INTO webhook_deliveries
+            (tenant_id, transaction_id, payload, status, attempt_count, created_at)
+            VALUES ($1, $2, '{}'::jsonb, 'failed', 1, NOW() - INTERVAL '10 minutes')
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(uuid::Uuid::new_v4())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    let from = chrono::Utc::now() - chrono::Duration::hours(1);
+    let to = chrono::Utc::now();
+
+    // Request with a limit of 2; the query should return at most 2 rows.
+    let deliveries = synapse_core::db::webhook::list_deliveries_for_replay(
+        &pool,
+        tenant_id,
+        Some(from),
+        Some(to),
+        Some("failed"),
+        2,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(deliveries.len(), 2, "limit must bound the result set");
+
+    // Verify the handler reports truncation when more rows exist than the limit.
+    let response = synapse_core::handlers::admin::webhook_replay::replay_webhooks(
+        &pool,
+        tenant_id,
+        Some(from),
+        Some(to),
+        Some("failed"),
+        Some(2),
+        true,
+        "test-admin",
+    )
+    .await
+    .unwrap();
+
+    assert!(response.truncated, "response must report truncation");
+    assert_eq!(response.deliveries.len(), 2);
+}

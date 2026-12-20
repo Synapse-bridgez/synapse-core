@@ -57,7 +57,7 @@ cargo build                 # Build check
 cargo test                  # Test check
 
 # If migrations added:
-./scripts/check-migration-safety.sh
+./scripts/check-migration-safety.sh migrations
 
 # Commit and push
 git add .

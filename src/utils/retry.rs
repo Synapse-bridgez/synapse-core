@@ -73,7 +73,8 @@ where
             // The guard `attempt < max_retries` is what skips the sleep on the
             // final attempt: once the retries are used up this arm is not taken
             // and the error is returned immediately by the arm below.
-            Err(err) if attempt < max_retries && is_transient_db_error(&err) => {
+            // Non-retryable errors short-circuit immediately (no backoff sleep).
+            Err(err) if attempt < max_retries && is_retryable(&err) => {
                 attempt += 1;
                 // Exponential backoff: base * 2^(attempt-1), capped at 10s
                 let exp_delay = base_delay_ms * (1u64 << (attempt - 1).min(6));
@@ -342,6 +343,62 @@ mod tests {
         .await;
 
         assert!(result.is_err());
+        assert_eq!(call_count.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn test_non_retryable_error_returns_immediately_no_sleep() {
+        let call_count = Arc::new(AtomicU32::new(0));
+        let cc = call_count.clone();
+        let started = std::time::Instant::now();
+
+        let result: Result<u32, sqlx::Error> = retry_with_backoff(
+            "test_op",
+            5,
+            60_000, // would be very slow if we slept
+            |_e| false, // nothing is retryable
+            || {
+                let cc = cc.clone();
+                async move {
+                    cc.fetch_add(1, Ordering::SeqCst);
+                    Err(sqlx::Error::RowNotFound)
+                }
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(sqlx::Error::RowNotFound)));
+        assert_eq!(call_count.load(Ordering::SeqCst), 1, "non-retryable must not be retried");
+        assert!(started.elapsed() < Duration::from_secs(1), "must not sleep on non-retryable error");
+    }
+
+    #[tokio::test]
+    async fn test_final_error_is_last_observed() {
+        let call_count = Arc::new(AtomicU32::new(0));
+        let cc = call_count.clone();
+
+        // First two attempts return PoolTimedOut (retryable), last returns PoolClosed.
+        // The returned error must be the last observed (PoolClosed).
+        let result: Result<u32, sqlx::Error> = retry_with_backoff(
+            "test_op",
+            2,
+            1,
+            |e| matches!(e, sqlx::Error::PoolTimedOut),
+            || {
+                let cc = cc.clone();
+                async move {
+                    let n = cc.fetch_add(1, Ordering::SeqCst);
+                    if n < 2 {
+                        Err(sqlx::Error::PoolTimedOut)
+                    } else {
+                        Err(sqlx::Error::PoolClosed)
+                    }
+                }
+            },
+        )
+        .await;
+
+        assert!(matches!(result, Err(sqlx::Error::PoolClosed)));
         assert_eq!(call_count.load(Ordering::SeqCst), 3);
     }
 }

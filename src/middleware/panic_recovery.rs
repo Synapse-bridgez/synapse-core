@@ -20,6 +20,12 @@ pub async fn panic_recovery_middleware(req: Request<Body>, next: Next<Body>) -> 
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_owned())
         .unwrap_or_else(|| "unknown".to_string());
+    let tenant_id = req
+        .extensions()
+        .get::<uuid::Uuid>()
+        .copied()
+        .map(|id| id.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
 
     let result = AssertUnwindSafe(next.run(req)).catch_unwind().await;
 
@@ -40,6 +46,7 @@ pub async fn panic_recovery_middleware(req: Request<Body>, next: Next<Body>) -> 
             // The payload is never included in the client response.
             tracing::error!(
                 correlation_id = %correlation_id,
+                tenant_id = %tenant_id,
                 method = %method,
                 path = %uri.path(),
                 panic.message = %panic_msg,
@@ -177,5 +184,56 @@ mod tests {
             "panic payload must be logged, fields: {fields:?}"
         );
         assert_eq!(get("path"), "/boom");
+    }
+
+    #[tokio::test]
+    async fn test_panic_log_includes_path_and_tenant() {
+        let subscriber = CapturingSubscriber::default();
+        let events = subscriber.events.clone();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let tenant_id = uuid::Uuid::new_v4();
+
+        let app = Router::new()
+            .route(
+                "/tenant-boom",
+                get(|| async {
+                    panic!("tenant panic detail");
+                }),
+            )
+            .layer(axum::middleware::from_fn(panic_recovery_middleware));
+
+        let mut request = Request::builder()
+            .method("GET")
+            .uri("/tenant-boom")
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(tenant_id);
+
+        let response = app.oneshot(request).await.unwrap();
+
+        assert_eq!(response.status(), axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+
+        let events = events.lock().unwrap();
+        let panic_event = events
+            .iter()
+            .find(|(message, _)| message.contains("Handler panicked"))
+            .expect("panic must be logged at error level");
+
+        let fields = &panic_event.1;
+        let get = |name: &str| {
+            fields
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+
+        assert_eq!(get("path"), "/tenant-boom");
+        assert_eq!(get("tenant_id"), tenant_id.to_string());
+        assert!(
+            get("panic.message").contains("tenant panic detail"),
+            "panic payload must be logged, fields: {fields:?}"
+        );
     }
 }

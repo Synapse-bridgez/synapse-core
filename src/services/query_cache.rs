@@ -3,6 +3,7 @@ use crate::middleware::idempotency::RedisCircuitBreaker;
 use lru::LruCache;
 use redis::{aio::ConnectionManager, AsyncCommands, Client};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,8 +15,76 @@ use std::time::{Duration, Instant};
 /// capacity happens to push them out.
 #[derive(Clone)]
 struct CacheEntry {
-    value: String,
+    value: Arc<String>,
     expires_at: Instant,
+}
+
+/// Tracks which cache keys reference which tables so invalidation can touch
+/// only the affected keys instead of scanning the whole cache.
+#[derive(Default, Debug, Clone)]
+struct TableIndex {
+    table_to_keys: HashMap<String, HashSet<String>>,
+    key_to_tables: HashMap<String, HashSet<String>>,
+}
+
+impl TableIndex {
+    fn index_key(&mut self, key: &str, tables: &[&str]) {
+        self.unindex_key(key);
+        if tables.is_empty() {
+            return;
+        }
+        let table_set: HashSet<String> = tables.iter().map(|t| (*t).to_string()).collect();
+        for table in &table_set {
+            self.table_to_keys
+                .entry(table.clone())
+                .or_default()
+                .insert(key.to_string());
+        }
+        self.key_to_tables.insert(key.to_string(), table_set);
+    }
+
+    fn unindex_key(&mut self, key: &str) {
+        if let Some(tables) = self.key_to_tables.remove(key) {
+            for table in tables {
+                if let Some(keys) = self.table_to_keys.get_mut(&table) {
+                    keys.remove(key);
+                    if keys.is_empty() {
+                        self.table_to_keys.remove(&table);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Remove and return all keys that reference `table`, and clean up those
+    /// keys from any other table mappings.
+    fn take_table_keys(&mut self, table: &str) -> Vec<String> {
+        let Some(keys) = self.table_to_keys.remove(table) else {
+            return Vec::new();
+        };
+        let keys_vec: Vec<String> = keys.into_iter().collect();
+        for key in &keys_vec {
+            if let Some(other_tables) = self.key_to_tables.remove(key) {
+                for other in other_tables {
+                    if other == table {
+                        continue;
+                    }
+                    if let Some(other_keys) = self.table_to_keys.get_mut(&other) {
+                        other_keys.remove(key);
+                        if other_keys.is_empty() {
+                            self.table_to_keys.remove(&other);
+                        }
+                    }
+                }
+            }
+        }
+        keys_vec
+    }
+
+    #[cfg(test)]
+    fn keys_for_table(&self, table: &str) -> HashSet<String> {
+        self.table_to_keys.get(table).cloned().unwrap_or_default()
+    }
 }
 
 /// Redis connection pool configuration with performance tuning.
@@ -69,6 +138,9 @@ pub struct QueryCache {
     memory_misses: Arc<AtomicU64>,
     lru: Arc<Mutex<LruCache<String, CacheEntry>>>,
     memory_ttl: Duration,
+    /// Per-table index for O(entries-in-table) invalidation instead of scanning
+    /// every cached entry.
+    table_index: Arc<Mutex<TableIndex>>,
 }
 
 impl std::fmt::Debug for QueryCache {
@@ -163,6 +235,7 @@ impl QueryCache {
                 NonZeroUsize::new(cache_size).unwrap(),
             ))),
             memory_ttl: Duration::from_secs(memory_ttl_secs),
+            table_index: Arc::new(Mutex::new(TableIndex::default())),
         })
     }
 
@@ -179,7 +252,7 @@ impl QueryCache {
     pub async fn get<T: DeserializeOwned + Send>(
         &self,
         key: &str,
-    ) -> Result<Option<T>, redis::RedisError> {
+    ) -> Result<Option<Arc<T>>, redis::RedisError> {
         self.get_timed(key, &mut crate::db::slow_query::QueryTimer::new())
             .await
     }
@@ -194,7 +267,7 @@ impl QueryCache {
         &self,
         key: &str,
         timer: &mut crate::db::slow_query::QueryTimer,
-    ) -> Result<Option<T>, redis::RedisError> {
+    ) -> Result<Option<Arc<T>>, redis::RedisError> {
         CacheValidator::validate_key(key).map_err(cache_validation_error)?;
 
         // Try in-memory cache first. An entry past its `expires_at` is treated
@@ -204,9 +277,13 @@ impl QueryCache {
             if let Some(entry) = lru.get(key) {
                 if entry.expires_at > Instant::now() {
                     self.memory_hits.fetch_add(1, Ordering::Relaxed);
-                    if let Ok(value) = serde_json::from_str::<T>(&entry.value) {
+                    // The cached payload is stored as a shared `Arc<String>`;
+                    // cloning it is a cheap refcount bump rather than a deep
+                    // copy of the serialized value.
+                    let payload = Arc::clone(&entry.value);
+                    if let Ok(value) = serde_json::from_str::<T>(&payload) {
                         // Cache hit: the timer is never started.
-                        return Ok(Some(value));
+                        return Ok(Some(Arc::new(value)));
                     }
                 } else {
                     lru.pop(key);
@@ -234,18 +311,20 @@ impl QueryCache {
                 match value {
                     Some(v) => {
                         hits.fetch_add(1, Ordering::Relaxed);
-                        // Populate in-memory cache
+                        // Populate in-memory cache with a shared handle so
+                        // subsequent reads do not deep-clone the payload.
+                        let shared = Arc::new(v);
                         {
                             let mut lru_cache = lru.lock().unwrap();
                             lru_cache.put(
                                 key.clone(),
                                 CacheEntry {
-                                    value: v.clone(),
+                                    value: Arc::clone(&shared),
                                     expires_at: Instant::now() + memory_ttl,
                                 },
                             );
                         }
-                        Ok(Some(v))
+                        Ok(Some(shared))
                     }
                     None => {
                         misses.fetch_add(1, Ordering::Relaxed);
@@ -267,7 +346,10 @@ impl QueryCache {
             timer.start();
         }
 
-        Ok(result)
+        match result {
+            Some(raw) => Ok(Some(Arc::new(serde_json::from_str::<T>(&raw)?))),
+            None => Ok(None),
+        }
     }
 
     /// Tenant-scoped read. The tenant id is folded into the key so tenants
@@ -276,7 +358,7 @@ impl QueryCache {
         &self,
         tenant_id: &str,
         key: &str,
-    ) -> Result<Option<T>, redis::RedisError> {
+    ) -> Result<Option<Arc<T>>, redis::RedisError> {
         let scoped = tenant_scoped_key(tenant_id, key);
         self.get(&scoped).await
     }
@@ -292,6 +374,73 @@ impl QueryCache {
         self.invalidate(&scoped).await
     }
 
+    /// Store a value in Redis (with TTL) and the in-memory cache, and record
+    /// which tables the entry references for targeted invalidation.
+    pub async fn set_with_tables<T: Serialize + Send + Sync>(
+        &self,
+        key: &str,
+        value: &T,
+        ttl: Duration,
+        tables: &[&str],
+    ) -> Result<(), redis::RedisError> {
+        CacheValidator::validate_key(key).map_err(cache_validation_error)?;
+        let serialized = serde_json::to_string(value)
+            .map_err(|e| redis::RedisError::from((redis::ErrorKind::TypeError, "serialize failed", e.to_string())))?;
+
+        // Update in-memory cache and table index.
+        {
+            let mut lru = self.lru.lock().unwrap();
+            lru.put(
+                key.to_string(),
+                CacheEntry {
+                    value: serialized.clone(),
+                    expires_at: Instant::now() + self.memory_ttl,
+                },
+            );
+        }
+        self.index_key_tables(key, tables);
+
+        let pool = self.pool.clone();
+        let key_owned = key.to_string();
+        let ttl_secs = ttl.as_secs().max(1);
+        self.cb
+            .call(|| async move {
+                let mut conn = pool.clone();
+                let _: () = conn.set_ex(&key_owned, &serialized, ttl_secs).await?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Invalidate all cached entries that reference `table`.
+    ///
+    /// Uses the per-table index so only entries for the given table are touched
+    /// (no full-cache scan).
+    pub async fn invalidate_by_table(&self, table: &str) -> Result<(), redis::RedisError> {
+        let keys: Vec<String> = {
+            let mut table_index = self.table_index.lock().unwrap();
+            table_index.take_table_keys(table)
+        };
+
+        for key in keys {
+            self.invalidate(key.as_str()).await?;
+        }
+
+        Ok(())
+    }
+
+    fn index_key_tables(&self, key: &str, tables: &[&str]) {
+        let mut table_index = self.table_index.lock().unwrap();
+        table_index.index_key(key, tables);
+    }
+
+    /// Remove a key from the reverse index and from all table index sets that
+    /// reference it.
+    fn unindex_key(&self, key: &str) {
+        let mut table_index = self.table_index.lock().unwrap();
+        table_index.unindex_key(key);
+    }
+
     pub async fn invalidate(&self, key: &str) -> Result<(), redis::RedisError> {
         CacheValidator::validate_key(key).map_err(cache_validation_error)?;
 
@@ -300,6 +449,8 @@ impl QueryCache {
             let mut lru = self.lru.lock().unwrap();
             lru.pop(key);
         }
+        // Keep the table index consistent on direct key invalidation.
+        self.unindex_key(key);
 
         let pool = self.pool.clone();
         let key = key.to_string();
@@ -316,7 +467,7 @@ impl QueryCache {
 
 #[cfg(test)]
 mod tests {
-    use super::tenant_scoped_key;
+    use super::{tenant_scoped_key, TableIndex};
 
     #[test]
     fn identical_queries_for_different_tenants_get_distinct_keys() {
@@ -336,5 +487,38 @@ mod tests {
             tenant_scoped_key("tenant-a", query),
             tenant_scoped_key("tenant-a", query)
         );
+    }
+
+    #[test]
+    fn invalidate_by_table_removes_only_that_tables_entries() {
+        let mut index = TableIndex::default();
+        index.index_key("q:users:1", &["users"]);
+        index.index_key("q:users:2", &["users"]);
+        index.index_key("q:orders:1", &["orders"]);
+        index.index_key("q:payments:1", &["payments"]);
+
+        let removed = index.take_table_keys("users");
+        let mut removed = removed;
+        removed.sort();
+
+        assert_eq!(removed, vec!["q:users:1".to_string(), "q:users:2".to_string()]);
+        assert!(index.keys_for_table("users").is_empty());
+        assert_eq!(index.keys_for_table("orders"), std::collections::HashSet::from(["q:orders:1".to_string()]));
+        assert_eq!(index.keys_for_table("payments"), std::collections::HashSet::from(["q:payments:1".to_string()]));
+    }
+
+    #[test]
+    fn entry_referencing_two_tables_is_removed_when_either_is_invalidated() {
+        let mut index = TableIndex::default();
+        index.index_key("q:join:1", &["users", "orders"]);
+        index.index_key("q:users:only", &["users"]);
+
+        let removed = index.take_table_keys("users");
+        assert!(removed.contains(&"q:join:1".to_string()));
+        assert!(removed.contains(&"q:users:only".to_string()));
+
+        // The joined entry must also be gone from the other table's index.
+        assert!(index.keys_for_table("orders").is_empty());
+        assert!(index.keys_for_table("users").is_empty());
     }
 }

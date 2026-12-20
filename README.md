@@ -125,7 +125,7 @@ SELECT detach_old_partitions(12);
 SELECT maintain_partitions();
 ```
 
-More utilities available in `migrations/partition_utils.sql`.
+More utilities available in `docs/partition_utils.sql`.
 
 #### 📡 Webhook Endpoint (Under Development)
 

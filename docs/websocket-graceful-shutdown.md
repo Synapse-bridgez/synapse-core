@@ -11,11 +11,45 @@ For WebSocket clients, graceful shutdown means the server stops admitting new up
 1. The process receives SIGTERM or SIGINT.
 2. The server marks readiness as draining.
 3. Load balancers should stop routing new WebSocket upgrade requests to the instance.
-4. WebSocket handlers should reject new upgrades once draining is visible.
+4. WebSocket handlers should reject new upgrades once draining is visible, before acquiring a `ConnectionPermit`.
 5. Active handlers finish their current send or receive operation.
 6. Active handlers send a normal close frame when a shutdown signal is available.
 7. Each handler exits and drops its `ConnectionPermit`.
 8. Clients reconnect to a healthy instance and use the resync protocol from `docs/websocket-pagination.md`.
+
+```text
+SIGTERM / SIGINT
+      |
+      v
+readiness = draining
+      |
+      v
+reject new upgrades (before ConnectionPermit)
+      |
+      v
+active handlers finish current send / receive
+      |
+      v
+normal close frame
+      |
+      v
+ConnectionPermit dropped
+      |
+      v
+client reconnects + resync
+```
+
+## Timeouts and Limits
+
+The shutdown path is bounded by the following values. Each is either a config key or a constant; the defaults below are what the code uses when no override is supplied.
+
+| Setting | Source | Default | Applies to |
+|---------|--------|---------|------------|
+| `drain_timeout` | `ShutdownConfig.drain_timeout` (constant default, no config key) | 30 seconds (`Duration::from_secs(30)`) | GraphQL subscription drain window |
+| `max_connections` | `PoolConfig.max_connections` | 1000 | Maximum concurrent WebSocket connections |
+| `min_connections` | `PoolConfig.min_connections` | 10 | Minimum connections retained by the pool |
+
+`ConnectionPermit` is released deterministically when it is dropped, so permit accounting stays accurate as handlers exit during drain.
 
 ## Server Responsibilities
 
@@ -57,7 +91,7 @@ Clients should use bounded exponential backoff with jitter. After reconnecting, 
 
 ## Performance Considerations
 
-- Shutdown loops should be bounded by the application drain window.
+- Shutdown loops should be bounded by the application drain window (`ShutdownConfig.drain_timeout`, default 30 seconds).
 - Send buffers must remain bounded so slow clients cannot delay process termination indefinitely.
 - Permit release must be deterministic; leaked permits make active connection counts inaccurate.
 - Health checks should continue to mark stale connections unhealthy so dead sockets are closed during drain.
@@ -71,7 +105,7 @@ Clients should use bounded exponential backoff with jitter. After reconnecting, 
 | Client is slow or not reading | Drop or close according to bounded buffer policy |
 | Client disconnects during drain | Handler exits and drops its permit |
 | Final event send fails | Log a sanitized operational message and close |
-| Process receives shutdown without prior admin drain | `main.rs` starts drain before server shutdown |
+| Process receives shutdown without prior admin drain | SIGTERM/SIGINT marks readiness draining before the server stops accepting new work |
 | Client misses events during drain | Client reconnects and sends a `resync` request |
 
 ## Validation Checklist

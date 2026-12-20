@@ -1,11 +1,25 @@
 use crate::error::AppError;
 use crate::validation::state_transitions::{is_valid_transition, TRANSACTION_TRANSITIONS};
 
+/// Transaction statuses that are terminal (no outgoing transitions allowed).
+pub const TRANSACTION_TERMINAL_STATES: &[&str] = &["completed"];
+
+/// Returns true when `state` is a terminal transaction state.
+pub fn is_terminal_transaction_state(state: &str) -> bool {
+    TRANSACTION_TERMINAL_STATES.contains(&state)
+}
+
 /// Validates transaction status transitions according to the state machine.
 ///
 /// Valid transitions are defined in `state_transitions::TRANSACTION_TRANSITIONS`.
 /// Same-state transitions are always valid (idempotent).
+/// Terminal states have no outgoing transitions.
 pub fn validate_status_transition(from: &str, to: &str) -> Result<(), AppError> {
+    if from != to && is_terminal_transaction_state(from) {
+        return Err(AppError::InvalidStatusTransition(format!(
+            "Cannot transition from '{from}' to '{to}'"
+        )));
+    }
     if is_valid_transition(from, to, TRANSACTION_TRANSITIONS) {
         Ok(())
     } else {
