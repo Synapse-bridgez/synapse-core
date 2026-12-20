@@ -9,6 +9,7 @@ use std::fmt;
 
 /// WebSocket-specific error types with security considerations
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", content = "detail")]
 pub enum WsError {
     /// Authentication failed - safe to expose to client
     AuthenticationFailed,
@@ -69,6 +70,52 @@ impl WsError {
     /// Check if this error is safe to expose to the client
     pub fn is_client_safe(&self) -> bool {
         !self.should_log_details()
+    }
+
+    /// Get the stable, machine-readable error code
+    ///
+    /// Assistive clients can use this code to distinguish error categories
+    /// (e.g. rate limiting vs. authentication failure) without parsing the
+    /// human-readable message.
+    pub fn code(&self) -> &'static str {
+        match self {
+            WsError::AuthenticationFailed => "AUTH_FAILED",
+            WsError::InvalidMessageFormat => "INVALID_PAYLOAD",
+            WsError::MessageLimitExceeded => "RATE_LIMITED",
+            WsError::ConnectionTimeout => "TIMEOUT",
+            WsError::InternalError => "INTERNAL_ERROR",
+            WsError::DatabaseError => "DATABASE_ERROR",
+            WsError::SerializationError => "SERIALIZATION_ERROR",
+        }
+    }
+
+    /// Serialize this error into the wire payload sent over the socket.
+    ///
+    /// The payload always contains a stable `code` and a human-readable
+    /// `message` (read aloud by assistive technology).
+    pub fn to_payload(&self) -> WsErrorPayload {
+        WsErrorPayload {
+            code: self.code().to_string(),
+            message: self.client_message().to_string(),
+        }
+    }
+}
+
+/// Wire payload for WebSocket error frames
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WsErrorPayload {
+    /// Stable, machine-readable error code
+    pub code: String,
+    /// Human-readable message suitable for screen readers
+    pub message: String,
+}
+
+impl Serialize for WsError {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        self.to_payload().serialize(serializer)
     }
 }
 
@@ -233,5 +280,27 @@ mod tests {
     fn test_ws_error_is_client_safe() {
         assert!(WsError::AuthenticationFailed.is_client_safe());
         assert!(!WsError::InternalError.is_client_safe());
+    }
+
+    #[test]
+    fn test_ws_error_serializes_code_and_message() {
+        let variants = [
+            (WsError::AuthenticationFailed, "AUTH_FAILED"),
+            (WsError::InvalidMessageFormat, "INVALID_PAYLOAD"),
+            (WsError::MessageLimitExceeded, "RATE_LIMITED"),
+            (WsError::ConnectionTimeout, "TIMEOUT"),
+            (WsError::InternalError, "INTERNAL_ERROR"),
+            (WsError::DatabaseError, "DATABASE_ERROR"),
+            (WsError::SerializationError, "SERIALIZATION_ERROR"),
+        ];
+
+        for (error, expected_code) in variants {
+            let json = serde_json::to_value(&error).unwrap();
+            let code = json.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            let message = json.get("message").and_then(|v| v.as_str()).unwrap_or("");
+            assert_eq!(code, expected_code);
+            assert!(!code.is_empty());
+            assert!(!message.is_empty());
+        }
     }
 }

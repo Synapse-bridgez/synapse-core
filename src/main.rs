@@ -335,7 +335,11 @@ async fn serve(
     tracing::info!("WebSocket broadcast channel initialized");
 
     // Initialize feature flags service
-    let feature_flags = FeatureFlagService::new(pool.clone());
+    let feature_flags = FeatureFlagService::new_with_cache(
+        pool.clone(),
+        std::time::Duration::from_secs(config.feature_flag_cache_ttl_secs),
+        config.feature_flag_cache_max_entries,
+    );
     tracing::info!("Feature flags service initialized");
 
     // Initialize secrets store and start rotation task (if Vault is configured).
@@ -368,6 +372,23 @@ async fn serve(
     let _asset_cache =
         synapse_core::AssetCache::start(pool.clone(), std::time::Duration::from_secs(300)).await;
     tracing::info!("Asset registry cache initialized");
+
+    let audit_log_batcher = std::sync::Arc::new(synapse_core::db::audit::AuditLogBatcher::new(
+        std::sync::Arc::new(synapse_core::db::audit::PgAuditLogSink::new(pool.clone())),
+        synapse_core::db::audit::DEFAULT_AUDIT_BATCH_SIZE,
+    ));
+    let shutdown_audit_batcher = audit_log_batcher.clone();
+    let flush_batcher = audit_log_batcher.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(synapse_core::db::audit::audit_flush_interval());
+        loop {
+            ticker.tick().await;
+            if let Err(e) = flush_batcher.flush().await {
+                tracing::error!("Periodic audit log flush failed: {}", e);
+            }
+        }
+    });
+
     let app_state = AppState {
         db: pool.clone(),
         pool_manager,
@@ -391,6 +412,7 @@ async fn serve(
         ws_connection_pool: Arc::new(synapse_core::ws::connection_pool::ConnectionPool::new(
             synapse_core::ws::connection_pool::PoolConfig::default(),
         )),
+        audit_log_batcher,
     };
 
     // Load tenant configs on startup
@@ -639,6 +661,13 @@ async fn serve(
     let _ = processor_shutdown.send(true);
     if let Err(e) = scheduler.stop().await {
         tracing::warn!("Error stopping job scheduler: {}", e);
+    }
+
+    // Flush buffered audit log records before draining DB connections.
+    if let Err(e) = shutdown_audit_batcher.flush().await {
+        tracing::error!("Failed to flush audit log batch on shutdown: {}", e);
+    } else {
+        tracing::info!("Audit log batch flushed on shutdown");
     }
 
     // Gracefully drain and close the database pools before exiting.

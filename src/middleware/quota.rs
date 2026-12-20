@@ -353,3 +353,48 @@ mod tests {
         assert_eq!(effective_limit(None, &default), 7);
     }
 }
+
+use axum::{
+    body::Body,
+    extract::State,
+    http::{Request, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    Json,
+};
+use serde_json::json;
+
+/// Rate limit / quota middleware for public webhook and callback routes.
+///
+/// Important: this layer must run *inside* validation layers so that requests
+/// rejected by input validation never consume tenant quota. In Axum layer order
+/// that means `.layer(rate_limit_middleware).layer(validate_...)` at the call
+/// site (validation is outer and runs first).
+pub async fn rate_limit_middleware(
+    State(state): State<crate::AppState>,
+    req: Request<Body>,
+    next: Next,
+) -> Response {
+    let tenant_key = req
+        .headers()
+        .get("x-tenant-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("anonymous")
+        .to_string();
+
+    let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| state.config.redis_url.clone());
+    let manager = match QuotaManager::new(&redis_url) {
+        Ok(m) => m,
+        Err(_) => return next.run(req).await,
+    };
+
+    match manager.consume_quota(&tenant_key).await {
+        Ok(true) => next.run(req).await,
+        Ok(false) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "quota exceeded"})),
+        )
+            .into_response(),
+        Err(_) => next.run(req).await,
+    }
+}

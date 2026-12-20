@@ -8,11 +8,13 @@ This implementation provides a **tamper-evident audit logging system** for all c
 
 ### Database Schema
 
-The audit logging system uses an **append-only table** design that prevents tampering:
+`audit_logs` is a **range-partitioned parent table** keyed on `created_at`, with one child partition per month. Writes go through the partitioned path in `src/db/audit.rs` and `src/db/partition.rs`; the parent table itself holds no rows. The partition mechanics (partition naming, creation, and maintenance) are described in [docs/partitioning.md](partitioning.md) and are not repeated here.
+
+The parent table is declared as:
 
 ```sql
 CREATE TABLE audit_logs (
-    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    id UUID NOT NULL DEFAULT gen_random_uuid(),
     entity_id UUID NOT NULL,
     entity_type VARCHAR(50) NOT NULL,
     action VARCHAR(50) NOT NULL,
@@ -20,18 +22,22 @@ CREATE TABLE audit_logs (
     new_val JSONB,
     actor VARCHAR(255) NOT NULL DEFAULT 'system',
     timestamp TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (id, created_at)
+) PARTITION BY RANGE (created_at);
 ```
 
 **Key Design Decisions:**
-- **Append-Only**: Rows are never updated. Rows are removed only by the retention job (see [Retention and archival](#retention-and-archival)), which archives them first and keeps rows for disputed transactions
-- **JSONB Storage**: Flexible diff format for any entity changes
-- **Indexed for Performance**: Multiple indexes for efficient queries
-- **Timestamps**: `timestamp` and `created_at` both default to `NOW()` in the database. `AuditLog::log()` does not write either column, so both record the insert time
-- **Actor Tracking**: Records who (system/user) made the change
+- **Partitioned by time**: `created_at` is part of the primary key (`PRIMARY KEY (id, created_at)`), which PostgreSQL requires for partitioned tables. Monthly child partitions are created by `src/db/partition.rs`.
+- **Append-Only**: Rows are never updated. Rows are removed only by the retention job (see [Retention and archival](#retention-and-archival)), which archives them first and keeps rows for disputed transactions.
+- **JSONB Storage**: Flexible diff format for any entity changes.
+- **Indexed for Performance**: Indexes are defined on the parent table and inherited by every partition.
+- **Timestamps**: `timestamp` and `created_at` both default to `NOW()` in the database. `AuditLog::log()` does not write either column, so both record the insert time. `created_at` is the partition key.
+- **Actor Tracking**: Records who (system/user) made the change.
 
 ### Indexes
+
+Indexes are created on the partitioned parent and automatically applied to each monthly partition:
 
 ```sql
 CREATE INDEX idx_audit_logs_entity_id ON audit_logs(entity_id);
@@ -42,7 +48,8 @@ CREATE INDEX idx_audit_logs_action ON audit_logs(action);
 CREATE INDEX idx_audit_logs_entity_timestamp ON audit_logs(entity_id, timestamp DESC);
 ```
 
-These indexes enable fast queries for audit trail reporting and forensic analysis.
+These indexes enable fast queries for audit trail reporting and forensic analysis. Because queries against the parent table are pruned to the relevant monthly partitions when a `created_at` predicate is supplied, always filter on `created_at` where possible.
+=======
 
 ## Implementation Details
 
@@ -218,15 +225,40 @@ for (id, entity_id, entity_type, action, old_val, new_val, actor, timestamp) in 
 }
 ```
 
+## Batched audit log writes
+
+For non-transactional audit write paths that do not need to participate in a
+business-entity transaction, `src/db/audit.rs` provides `AuditLogBatcher`.
+
+- **Buffering:** records are queued in memory and flushed as a batch.
+- **Size trigger:** when the buffer reaches `DEFAULT_AUDIT_BATCH_SIZE` (100),
+  the batcher flushes automatically.
+- **Time trigger:** the application spawns a periodic flush loop using
+  `audit_flush_interval()` (default 5 seconds, configurable via
+  `AUDIT_LOG_FLUSH_INTERVAL_SECS`).
+- **Single connection/transaction per flush:** `PgAuditLogSink::write_batch`
+  opens one database transaction and writes the whole batch before committing.
+- **Failure behavior:** if a flush fails, the batch is restored to the buffer
+  and the error is returned to the caller; records are not dropped silently.
+- **Shutdown:** the application flushes the batcher during graceful shutdown so
+  buffered records are not lost when the process exits.
+
+Transactional audit writes that must commit atomically with business changes
+continue to use `AuditLog::log()` with the caller's SQL transaction.
+
 ## Retention and archival
 
-`audit::run_retention` (in `src/db/audit.rs`) enforces the retention period:
+`audit::run_retention` (in `src/db/audit.rs`) enforces the retention period using the partition machinery in `src/db/partition.rs`:
 
 - The period is read from `AUDIT_LOG_RETENTION_DAYS` and defaults to 365 days. A missing, non-numeric, zero or negative value falls back to the default.
-- Rows older than the cutoff are exported to a gzip archive through an `ArchiveStorage` backend (`LocalDiskArchiveStorage` writes to local disk).
-- Rows are deleted only after the archive write returns success. If the write fails, the run returns an error and `audit_logs` is left untouched.
-- Rows that belong to disputed transactions are never deleted.
+- Retention works at partition granularity: whole monthly partitions that fall entirely before the cutoff are candidates for removal, rather than individual rows being deleted from a single table.
+- Before a partition is dropped, its rows are exported to a gzip archive through an `ArchiveStorage` backend (`LocalDiskArchiveStorage` writes to local disk).
+- A partition is dropped only after the archive write returns success. If the write fails, the run returns an error and the partition is left untouched.
+- Rows that belong to disputed transactions are never discarded; a partition containing such rows is retained.
 - Each archive is recorded in the `audit_log_archives` table (`location`, `checksum`, `row_count`, `covers_from`, `covers_to`) so a period's archive can be located and verified.
+
+See [docs/partitioning.md](partitioning.md) for how partitions are created, named, and maintained.
+=======
 
 ## Compliance Benefits
 
@@ -279,9 +311,10 @@ fn test_audit_log_creation() {
 
 ## Migration Path
 
-The migration `20260220000001_audit_logs.sql` is applied automatically on:
+The audit log migrations (including the partitioned `audit_logs` parent table and its monthly partitions) are applied automatically on:
 1. Application startup via SQLx migrations
 2. Database setup in CI/CD pipelines
 3. Manual deployment with `sqlx migrate run`
 
-No special migration steps are required beyond normal deployment procedures.
+No special migration steps are required beyond normal deployment procedures. See [docs/partitioning.md](partitioning.md) for partition creation and maintenance details.
+=======

@@ -40,6 +40,7 @@ pub fn run(args: SetupArgs) -> anyhow::Result<()> {
     }
 
     if !args.skip_migrations {
+        ensure_database_exists()?;
         run_migrations()?;
     }
 
@@ -115,6 +116,55 @@ fn wait_for_postgres() -> anyhow::Result<()> {
         }
     }
     anyhow::bail!("PostgreSQL did not become ready in time.")
+}
+
+fn ensure_database_exists() -> anyhow::Result<()> {
+    println!("\n-- Ensuring database exists --");
+    let output = std::process::Command::new("sqlx")
+        .args(["database", "create"])
+        .output();
+
+    match output {
+        Ok(out) if out.status.success() => {
+            println!("  Database created.");
+            // Fresh database: the app role script is required for RLS enforcement.
+            // Docker init applies it automatically; for local/non-docker setups we
+            // surface the exact command instead of silently skipping it.
+            let role_script = "scripts/db-init/01-create-app-role.sql";
+            if std::path::Path::new(role_script).exists() {
+                println!(
+                    "  Note: apply the app role (required for RLS) as a superuser if not using docker init:\n    psql \"$DATABASE_URL\" -f {role_script}"
+                );
+            }
+            Ok(())
+        }
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let combined = format!("{stderr}\n{stdout}").to_lowercase();
+            if combined.contains("already exists") {
+                println!("  Database already exists.");
+                Ok(())
+            } else {
+                let db_url = std::env::var("DATABASE_URL").unwrap_or_default();
+                let db_name = db_url.rsplit('/').next().unwrap_or("<database>");
+                anyhow::bail!(
+                    "Database does not exist or could not be created.\n                     sqlx database create failed: {}{}\n                     Create it manually, then rerun `cargo xtask setup`:\n  createdb {}",
+                    stderr.trim(),
+                    if stdout.trim().is_empty() { String::new() } else { format!("\n{}", stdout.trim()) },
+                    db_name
+                )
+            }
+        }
+        Err(e) => {
+            let db_url = std::env::var("DATABASE_URL").unwrap_or_default();
+            let db_name = db_url.rsplit('/').next().unwrap_or("<database>");
+            anyhow::bail!(
+                "failed to run `sqlx database create` (is sqlx-cli installed?): {e}\n                 Create the database manually, then rerun `cargo xtask setup`:\n  createdb {}",
+                db_name
+            )
+        }
+    }
 }
 
 fn run_migrations() -> anyhow::Result<()> {
