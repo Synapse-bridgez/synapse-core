@@ -51,13 +51,19 @@ ignore = [
     "RUSTSEC-2026-0367",
     "RUSTSEC-2026-0368",
     "RUSTSEC-2026-0369",
-    # quick-xml 0.26.0, pinned by inferno 0.11.21 (pprof's flamegraph
-    # feature). RUSTSEC-2026-0412 (quadratic-time entity/attribute parsing)
-    # fixes in quick-xml >=0.37, which needs a newer inferno release; the
-    # only XML this tree parses is our own generated flamegraph SVG, never
-    # untrusted input. Tracked with the inferno/pprof upgrade.
-    # Reviewed 2026-11-20.
-    "RUSTSEC-2026-0412",
+    # zip 0.6.6 (same build-only utoipa-swagger-ui 4.x dependency as above).
+    # RUSTSEC-2026-0429/0545/0548 are additional zip extract/stream issues
+    # fixed in zip >=9; same constraint applies (needs utoipa-swagger-ui 5+
+    # -> axum 0.6 -> 0.7+ upgrade). Only unpacks the pinned Swagger UI
+    # bundle at build time, never untrusted archives. Reviewed 2026-12-18.
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+    # chrono 0.4.44 is flagged unmaintained (RUSTSEC-2026-0543) with no safe
+    # in-place upgrade; it is a deep transitive dependency (sqlx 0.7, async-graphql,
+    # cron) and a direct dependency used across the codebase. Migration to
+    # time/jiff requires a dedicated change. Reviewed 2026-12-18.
+    "RUSTSEC-2026-0543",
 ]
 
 [licenses]

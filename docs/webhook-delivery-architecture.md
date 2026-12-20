@@ -56,10 +56,7 @@ implements today; it is documented as-is.
 
 - **Attempt count**: `MAX_ATTEMPTS = 5` (`webhook_dispatcher.rs`). `attempt_count`
   is incremented *before* the outcome is evaluated, so a delivery gets at most
-  5 HTTP attempts in total (the initial send plus 4 retries). The 5th failed
-  attempt takes the `attempt_count >= MAX_ATTEMPTS` branch: the delivery is
-  marked `status='failed'` and copied into `webhook_delivery_dlq` with its full
-  attempt history.
+  5 HTTP attempts in total (the initial send plus 4 retries).
 - **Backoff shape**: exponential, computed in `handle_failure` as
   `BASE_DELAY_SECS * 2^attempt_count` with `BASE_DELAY_SECS = 10` seconds, then
   passed through `crate::utils::retry::apply_jitter`, which applies a ±25%
@@ -71,6 +68,13 @@ implements today; it is documented as-is.
   The jittered delay is added to `now` to produce `next_attempt_at`; the row
   stays `status='pending'` and is picked up by the next poll cycle that finds
   it due.
+- **Permanent failure**: a delivery is permanently failed only when
+  `attempt_count >= MAX_ATTEMPTS` (i.e. the 5th failed attempt). That attempt
+  takes the `attempt_count >= MAX_ATTEMPTS` branch: the delivery is marked
+  `status='failed'` and copied into `webhook_delivery_dlq` with its full
+  attempt history. Non-2xx responses, transport errors and timeouts are all
+  treated identically as retryable failures until the attempt budget is
+  exhausted; there is no status-code-based permanent-failure shortcut.
 - **Timeout**: the dispatcher's `reqwest::Client` is built with a 10s request
   timeout (`HttpClient::builder().timeout(Duration::from_secs(10))`), so a
   hung endpoint counts as a failed attempt after 10s and enters the same
@@ -79,6 +83,17 @@ implements today; it is documented as-is.
 - **Not retried**: rate-limited deliveries and deliveries rescheduled because
   the endpoint's circuit breaker is `Open` (or lost the half-open probe lease)
   are pushed to a later `next_attempt_at` **without** consuming an attempt.
+- **Permanent failures**: a non-2xx response is classified before a retry is
+  scheduled. Any 4xx response **other than 408 and 429** (e.g. 400, 401, 403,
+  404, 410, 422) is treated as a permanent failure: the delivery is marked
+  `status='failed'` immediately after that single attempt, without consuming
+  the remaining retry budget, and is routed to `webhook_delivery_dlq` like an
+  exhausted delivery. The delivery record stores the final `status` and the
+  last response code (`response_status`) so operators can see why it stopped.
+- **Retryable responses**: 5xx responses, 408 (Request Timeout) and 429 (Too
+  Many Requests) remain retryable and follow the backoff schedule above until
+  `MAX_ATTEMPTS` is reached.
+=======
 
 Replay interacts with this policy: a delivery that exhausted its 5 attempts
 sits in the DLQ, and replaying it (see `docs/webhook-replay.md`) starts a fresh
@@ -104,7 +119,15 @@ Per-endpoint, `max_delivery_rate` requests per 60s window, tracked via `webhook_
 
 ## Failure logs
 
-A delivery that fails for any reason (transport error, timeout, or a non-2xx response) is logged by `handle_failure` in `src/services/webhook_dispatcher.rs`. Each failure line carries `delivery_id` (the `webhook_deliveries.id`, which is also the id the DLQ replay endpoint takes), `endpoint_id`, the attempt number and `response_status` (empty when the request got no response). Search the logs for the `delivery_id` to follow one delivery from its first failure to the DLQ.
+A delivery that fails for any reason (transport error, timeout, or a non-2xx response) is logged by `handle_failure` in `src/services/webhook_dispatcher.rs`. Search the logs for the `delivery_id` to follow one delivery from its first failure to the DLQ.
+
+| Field | Description |
+|---|---|
+| `delivery_id` | `webhook_deliveries.id` (also the id accepted by the DLQ replay endpoint) |
+| `endpoint_id` | Owning endpoint id |
+| `target` | Redacted destination (`scheme://host[:port]/path` only; query/fragment stripped to avoid leaking secrets) |
+| `attempt` / `attempt_count` | Attempt number for the failure |
+| `response_status` | HTTP status code when a response was received (`None`/absent when the request never got a response) |
 
 ## DLQ replay
 

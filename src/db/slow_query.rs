@@ -5,6 +5,53 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Counter for slow queries
 pub static SLOW_QUERY_COUNT: AtomicU64 = AtomicU64::new(0);
 
+/// Slow-query logger configured once at startup.
+///
+/// Holds the threshold used to classify queries as slow so callers do not need
+/// to read/parse the environment on every query.
+#[derive(Debug, Clone, Copy)]
+pub struct SlowQueryLogger {
+    threshold_ms: u64,
+}
+
+impl SlowQueryLogger {
+    /// Creates a logger with an explicit threshold.
+    ///
+    /// A threshold of 0 is rejected because it would classify every query as
+    /// slow and is almost always a configuration mistake.
+    pub fn new(threshold_ms: u64) -> Result<Self, String> {
+        if threshold_ms == 0 {
+            return Err("SLOW_QUERY_THRESHOLD_MS must be greater than 0".to_string());
+        }
+        Ok(Self { threshold_ms })
+    }
+
+    /// Loads the threshold from `SLOW_QUERY_THRESHOLD_MS` (default: 500).
+    pub fn from_env() -> Result<Self, String> {
+        let raw = std::env::var("SLOW_QUERY_THRESHOLD_MS").unwrap_or_else(|_| "500".to_string());
+        let threshold_ms = raw.trim().parse::<u64>().map_err(|e| {
+            format!("invalid SLOW_QUERY_THRESHOLD_MS={raw:?}: {e}")
+        })?;
+        Self::new(threshold_ms)
+    }
+
+    pub fn threshold_ms(&self) -> u64 {
+        self.threshold_ms
+    }
+
+    pub fn log(&self, query_name: &str, query_sql: &str, duration_ms: u64, rows_affected: usize) {
+        log_query_timing(query_name, query_sql, duration_ms, rows_affected, self.threshold_ms);
+    }
+
+    pub fn log_lazy<F>(&self, query_name: &str, format_sql: F, duration_ms: u64, rows_affected: usize)
+    where
+        F: FnOnce() -> String,
+    {
+        log_query_timing_lazy(query_name, format_sql, duration_ms, rows_affected, self.threshold_ms);
+    }
+}
+
+
 /// Compute a short stable hash of the SQL statement text.
 /// Returns the first 16 hex characters of a 64-bit hash, which is enough to
 /// group occurrences without exposing parameter values or bloating log storage.
@@ -291,5 +338,27 @@ mod tests {
         assert!(timer.elapsed_ms().is_some());
         // Threshold of u64::MAX means the query is never considered slow.
         assert!(!timer.finish("fast_query", "SELECT 1", 1, u64::MAX));
+    }
+
+    #[test]
+    fn slow_query_logger_rejects_invalid_threshold() {
+        let err = SlowQueryLogger::new(0).unwrap_err();
+        assert!(err.contains("SLOW_QUERY_THRESHOLD_MS"));
+    }
+
+    #[test]
+    fn slow_query_logger_classifies_by_threshold() {
+        reset_slow_query_count();
+        let logger = SlowQueryLogger::new(100).unwrap();
+        assert_eq!(logger.threshold_ms(), 100);
+
+        // Below threshold: not slow, counter unchanged.
+        let before = get_slow_query_count();
+        logger.log("fast_q", "SELECT 1", 50, 1);
+        assert_eq!(get_slow_query_count(), before);
+
+        // At/above threshold: slow, counter increments.
+        logger.log("slow_q", "SELECT pg_sleep(1)", 150, 1);
+        assert_eq!(get_slow_query_count(), before + 1);
     }
 }

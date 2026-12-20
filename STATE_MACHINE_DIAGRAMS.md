@@ -56,17 +56,15 @@ Same-state transitions: Always valid (idempotent)
 │                   SETTLEMENT STATES                              │
 └─────────────────────────────────────────────────────────────────┘
 
-           voided ◄───────────────┐
-             │                    │
-             │                    │
-completed ───┤                    ├─→ pending_review
-             │                    │
-             │                    ├─→ disputed ────┬─→ adjusted
-             │                    │                │
-             └────────────────────┴────────────────┴─→ completed
+Terminal states (no outgoing transitions): completed, failed, voided
 
-Valid Transitions (7 total):
-├─ completed → pending_review    ✓
+pending_review ──┬─→ disputed ──┬─→ adjusted ──→ completed (terminal)
+                 │              │
+                 │              └─→ voided (terminal)
+                 ├─→ voided (terminal)
+                 └─→ completed (terminal)
+
+Valid Transitions (6 total):
 ├─ pending_review → disputed     ✓
 ├─ pending_review → voided       ✓
 ├─ pending_review → completed    ✓ (cancel review)
@@ -76,32 +74,29 @@ Valid Transitions (7 total):
 
 Same-state transitions: Always valid (idempotent)
 └─ X → X for any state          ✓
+
+Terminal states reject any outgoing transition:
+└─ completed/failed/voided → (any different state)  ✗
 ```
 
 ## Transition Paths
 
 ### Settlement Dispute Path
 ```
-completed ─→ pending_review ─→ disputed ─→ adjusted ─→ completed
-  (settle)    (to review)    (disputed)   (adjusted)   (final)
+pending_review ─→ disputed ─→ adjusted ─→ completed
+  (to review)    (disputed)   (adjusted)   (final, terminal)
 ```
 
 ### Settlement Void Path
 ```
-completed ─→ pending_review ─→ voided
-  (settle)    (to review)     (released)
+pending_review ─→ voided
+  (to review)     (released, terminal)
 ```
 
 ### Settlement Cancel Review
 ```
-completed ─→ pending_review ─→ completed
-  (settle)    (to review)     (cancel)
-```
-
-### Settlement Adjustment Path (Full)
-```
-completed ─→ pending_review ─→ disputed ─→ adjusted ─→ completed
-  (settle)    (to review)    (disputed)   (adjust $)   (final)
+pending_review ─→ completed
+  (to review)     (final, terminal)
 ```
 
 ### Transaction Normal Flow

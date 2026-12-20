@@ -23,6 +23,10 @@ All error responses follow this format:
 | ERR_DATABASE_001 | 500 | Database connection error (`AppError::Database`) | Yes |
 | ERR_DATABASE_002 | 500 | Database query execution error (`AppError::DatabaseError`) | Yes |
 
+Notes:
+- `AppError::PoolAcquisitionTimeout` also returns `ERR_DATABASE_001`, but with HTTP status `503` (service unavailable / pool exhausted).
+- `sqlx::Error::RowNotFound` is converted to `AppError::NotFound` (`ERR_NOT_FOUND_001`, 404), not a database error.
+
 ### Validation Errors (ERR_VALIDATION_xxx)
 
 | Code | HTTP Status | Description |
@@ -53,6 +57,19 @@ All error responses follow this format:
 |------|-------------|-------------|
 | ERR_AUTH_001 | 401 | Invalid authentication credentials |
 | ERR_AUTH_002 | 403 | Insufficient permissions |
+
+These codes are emitted by the top-level `AppError` auth variants (`AuthenticationFailed`, `InsufficientPermissions`).
+
+The `src/auth/error.rs` module defines its own `AuthError` codes for the Vault/auth layer. They share the `ERR_AUTH_` prefix but have different meanings and are not part of the top-level `AppError` catalog:
+
+| Code | HTTP Status | `AuthError` meaning |
+|------|-------------|---------------------|
+| ERR_AUTH_001 | 401 | Invalid credentials |
+| ERR_AUTH_002 | 401 | Token expired |
+| ERR_AUTH_003 | 403 | Insufficient permissions |
+| ERR_AUTH_004 | 502 | Vault service unavailable |
+| ERR_AUTH_005 | 400 | Validation error |
+| ERR_AUTH_006 | 429 | Rate limit exceeded |
 
 ### Unauthorized Errors (ERR_UNAUTHORIZED_xxx)
 
@@ -97,6 +114,21 @@ All error responses follow this format:
 |------|-------------|-------------|
 | ERR_REDIS_001 | 500 | Redis operation failed |
 
+### Circuit Breaker Errors (ERR_CIRCUIT_BREAKER_xxx)
+
+| Code | HTTP Status | Description | Retryable |
+|------|-------------|-------------|-----------|
+| ERR_CIRCUIT_BREAKER_001 | 503 | Circuit breaker is open | Yes (after recovery) |
+
+### Security Errors (ERR_SECURITY_xxx)
+
+Defined in `src/security/error.rs` for security-layer checks (rate limiting and session validation).
+
+| Code | HTTP Status | Description |
+|------|-------------|-------------|
+| ERR_SECURITY_001 | 429 | Rate limit exceeded |
+| ERR_SECURITY_002 | 400 | Session validation failed |
+
 ## Error Variants
 
 Every variant of `AppError` in `src/error.rs` and the code and status it produces. Several variants share a code; the `error` message and `detail` still differ.
@@ -105,6 +137,7 @@ Every variant of `AppError` in `src/error.rs` and the code and status it produce
 |---------|------|-------------|-------|
 | `Database(sqlx::Error)` | ERR_DATABASE_001 | 500 | A database call failed. `sqlx::Error::RowNotFound` is converted to `NotFound` instead. The raw cause is logged, not returned. |
 | `DatabaseError(String)` | ERR_DATABASE_002 | 500 | A database error reported as a string. The raw text is logged, not returned. |
+| `PoolAcquisitionTimeout { .. }` | ERR_DATABASE_001 | 503 | Database pool acquisition timed out (pool exhausted/slow DB). Details are logged, not returned. |
 | `Validation(String)` | ERR_VALIDATION_001 | 400 | Request input failed validation. |
 | `NotFound(String)` | ERR_NOT_FOUND_001 | 404 | The requested resource does not exist. |
 | `Internal(String)` | ERR_INTERNAL_001 | 500 | An unexpected server-side failure. |
@@ -126,7 +159,26 @@ Every variant of `AppError` in `src/error.rs` and the code and status it produce
 | `AuthenticationFailed(String)` | ERR_AUTH_001 | 401 | The credentials could not be authenticated. |
 | `InsufficientPermissions(String)` | ERR_AUTH_002 | 403 | The caller is authenticated but not allowed to do this. |
 | `Redis(redis::RedisError)` | ERR_REDIS_001 | 500 | A Redis operation failed. The raw cause is logged, not returned. |
+| `CircuitBreakerOpen(String)` | ERR_CIRCUIT_BREAKER_001 | 503 | The circuit breaker is open. |
 | `Anyhow(anyhow::Error)` | ERR_INTERNAL_001 | 500 | An uncategorised internal error. |
+
+## GraphQL Errors
+
+GraphQL resolvers return errors with stable `extensions.code` values (see `src/graphql/error.rs`). The GraphQL layer uses the same `ERR_*` catalog codes:
+
+| GraphQL code constant | Code | Message |
+|-----------------------|------|---------|
+| `CODE_VALIDATION` | ERR_VALIDATION_001 | Validation error - invalid input |
+| `CODE_NOT_FOUND` | ERR_NOT_FOUND_001 | Resource not found |
+| `CODE_AUTHENTICATION` | ERR_AUTH_001 | Invalid authentication credentials |
+| `CODE_AUTHORIZATION` | ERR_AUTH_002 | Insufficient permissions |
+| `CODE_RATE_LIMITED` | ERR_RATE_LIMIT_001 | Rate limit exceeded |
+| `CODE_COMPLEXITY` | ERR_BAD_REQUEST_001 | Bad request - invalid parameters |
+| `CODE_DATABASE` | ERR_DATABASE_002 | Database query execution error |
+| `CODE_INTERNAL` | ERR_INTERNAL_001 | Internal server error |
+| `CODE_CONFLICT` | ERR_TRANSACTION_004 | Transaction already processed (idempotency) |
+
+`AppError` values mapped into GraphQL preserve the catalog code where possible; some `AppError` variants are mapped to a broader GraphQL category (for example validation-like domain errors map to `ERR_VALIDATION_001`).
 
 ## Using Error Codes
 
@@ -136,7 +188,7 @@ Clients can use error codes to implement intelligent retry logic:
 
 ```python
 # Example: Retry on transient errors
-TRANSIENT_ERRORS = ["ERR_DATABASE_001", "ERR_INTERNAL_001"]
+TRANSIENT_ERRORS = ["ERR_DATABASE_001", "ERR_INTERNAL_001", "ERR_CIRCUIT_BREAKER_001"]
 
 def handle_error(response):
     error_code = response["code"]
@@ -163,11 +215,22 @@ if response["code"] == "ERR_TRANSACTION_004":
 
 ## Version
 
-This error catalog is version 1.0.0. API consumers can retrieve the latest version via the `/errors` endpoint.
+This error catalog is version 1.1.0. API consumers can retrieve the latest version via the `/errors` endpoint.
 
 ## Changelog
 
+- 1.1.0 - Reconciled catalog with `src/error.rs`, `src/auth/error.rs`, `src/graphql/error.rs`, and `src/security/error.rs` (added circuit breaker/security sections, pool timeout and circuit breaker variants, auth-module code notes, GraphQL mapping).
 - 1.0.0 - Initial error catalog with 19 error codes
+
+## Stellar / Horizon Client Errors
+
+`StellarError` (defined in `src/stellar/client.rs` and re-exported from `src/stellar/mod.rs`) is returned by the Stellar/Horizon client. When Horizon responds with a non-success HTTP status, the error carries the HTTP status code and a truncated copy of the response body (at most 512 bytes) so operators can distinguish, for example, a `429` rate limit from a `503` outage. The full body is never logged at info level.
+
+| Variant | Context | Cause |
+|---------|---------|-------|
+| `StellarError::Http { status, body }` | HTTP status code and truncated response body (max 512 bytes) | Horizon returned a non-2xx response. |
+| `StellarError::Request(String)` | Transport error message | The request could not be sent or the response could not be read. |
+| `StellarError::Parse(String)` | Parse error message | The Horizon response body could not be decoded. |
 
 ## Retrying 429 responses
 

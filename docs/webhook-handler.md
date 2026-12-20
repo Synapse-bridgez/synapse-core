@@ -2,7 +2,9 @@
 
 ## Overview
 
-The webhook handler implements the `POST /callback/transaction` endpoint to receive fiat deposit events from the Stellar Anchor Platform.
+The webhook handler is implemented in `src/handlers/webhook.rs` (routed via
+`src/handlers/mod.rs`) and serves the `POST /callback/transaction` endpoint to
+receive fiat deposit events from the Stellar Anchor Platform.
 
 ## Endpoint
 
@@ -158,6 +160,17 @@ Example log output:
 INFO Received callback for transaction anchor-tx-12345 with amount 100.50 USD
 INFO Transaction 550e8400-e29b-41d4-a716-446655440000 persisted with status: pending
 ```
+
+## Retry and Failure Handling
+
+Outbound webhook deliveries are dispatched by `src/services/webhook_dispatcher.rs` using the retry helpers in `src/utils/retry.rs`. The retry schedule is:
+
+- **Attempts**: up to `MAX_ATTEMPTS = 5` delivery attempts per webhook.
+- **Backoff shape**: exponential backoff starting from `BASE_DELAY_SECS = 10` seconds (10s, 20s, 40s, 80s between attempts), with ±25% jitter applied to each delay.
+- **Max delay clamp**: none on the webhook path — the exponential delay is not capped.
+- **Permanent failure**: once `attempt_count >= MAX_ATTEMPTS`, the delivery is classified as permanently failed and routed to the `webhook_delivery_dlq` table for manual inspection/replay.
+
+See `docs/webhook-delivery-architecture.md` for the full delivery architecture; both documents describe the same attempt count, backoff shape and permanent-failure classification.
 
 ## Next Steps
 

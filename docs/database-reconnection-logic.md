@@ -42,6 +42,7 @@ The Database module provides pooled connections via `src/db/mod.rs` and `src/db/
 - `create_pool` builds a PostgreSQL pool with statement timeout and idle timeout configured from application settings.
 - Each connection is warmed up with `SELECT 1` during startup.
 - The warm-up step is intentionally fail-open: failures are logged but do not make pool creation brittle.
+- When reconnection attempts are exhausted, the returned error includes the last attempt's underlying cause (via the error source chain or formatted message) so failures can be diagnosed from logs. Connection strings and credentials are never included in that error.
 
 ### Statement timeouts
 
@@ -74,3 +75,13 @@ When writing new database code:
 ## Which failures are retried (telemetry exporter)
 
 `ReconnectionManager::run_with_retry` (in `src/telemetry/reconnection.rs`) retries only failures that can succeed later: transport errors and 5xx responses. A 4xx response (for example `401` or `403`) is returned at once as `ExportFailure::Status { status, body }`, so the error text carries the status code and body. A 4xx does not count toward `max_failures` and does not advance the backoff, because a retry cannot fix a bad credential or request. The backoff schedule itself is unchanged.
+
+### Exhaustion logging
+
+When the retry loop gives up after exhausting its attempts, an `error`-level log line is emitted that includes:
+
+- `attempts`: the number of attempts actually made
+- `max_attempts`: the configured maximum number of attempts
+- `last_error`: the message of the last error encountered
+
+These fields make it possible to tell from logs whether the reconnection loop ran at all and why it ultimately failed.

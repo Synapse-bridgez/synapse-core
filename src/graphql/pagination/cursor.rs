@@ -31,6 +31,21 @@ impl CursorPagination {
         first: Option<i64>,
         last: Option<i64>,
     ) -> Result<Self, String> {
+        Self::new_with_sort(after, before, first, last, None)
+    }
+
+    /// Creates a new cursor pagination and validates that any cursor carrying a
+    /// sort key was minted for the same ordering requested by the caller.
+    ///
+    /// Legacy cursors without a sort key are accepted (missing sort key is treated
+    /// as "unspecified") so existing clients do not break on deploy.
+    pub fn new_with_sort(
+        after: Option<String>,
+        before: Option<String>,
+        first: Option<i64>,
+        last: Option<i64>,
+        expected_sort: Option<&str>,
+    ) -> Result<Self, String> {
         // Validate that both first and last are not specified
         if first.is_some() && last.is_some() {
             return Err("Cannot specify both 'first' and 'last'".to_string());
@@ -53,11 +68,11 @@ impl CursorPagination {
         // Decode cursors once; the decoded values are reused by the offset
         // helper instead of re-parsing the raw cursor string.
         let decoded_after = match after {
-            Some(ref a) => Some(Self::decode_cursor(a)?),
+            Some(ref a) => Some(Self::decode_cursor_with_sort(a, expected_sort)?.0),
             None => None,
         };
         let decoded_before = match before {
-            Some(ref b) => Some(Self::decode_cursor(b)?),
+            Some(ref b) => Some(Self::decode_cursor_with_sort(b, expected_sort)?.0),
             None => None,
         };
 
@@ -81,7 +96,20 @@ impl CursorPagination {
 
     /// Encodes a value as a cursor
     pub fn encode_cursor(value: &str) -> String {
-        STANDARD.encode(value)
+        Self::encode_cursor_with_sort(value, None)
+    }
+
+    /// Encodes a value as a cursor, embedding the sort key used for the query.
+    /// A cursor carrying a sort key is rejected when decoded against a different
+    /// ordering. Legacy cursors without a sort key remain accepted.
+    pub fn encode_cursor_with_sort(value: &str, sort_key: Option<&str>) -> String {
+        match sort_key {
+            Some(sort) if !sort.is_empty() => {
+                // v2 envelope: "v2\x1f<sort>\x1f<value>"
+                STANDARD.encode(format!("v2\x1f{}\x1f{}", sort, value))
+            }
+            _ => STANDARD.encode(value),
+        }
     }
 
     /// Encodes a value as a cursor scoped to a tenant.
@@ -89,15 +117,65 @@ impl CursorPagination {
     /// The tenant id is embedded in the payload so that a cursor minted for one
     /// tenant cannot be replayed against another.
     pub fn encode_tenant_cursor(tenant_id: &str, value: &str) -> String {
-        STANDARD.encode(format!("{}:{}", tenant_id, value))
+        Self::encode_tenant_cursor_with_sort(tenant_id, value, None)
+    }
+
+    /// Encodes a tenant-scoped cursor that also carries the sort key it was minted for.
+    pub fn encode_tenant_cursor_with_sort(
+        tenant_id: &str,
+        value: &str,
+        sort_key: Option<&str>,
+    ) -> String {
+        match sort_key {
+            Some(sort) if !sort.is_empty() => {
+                // v2 envelope: "v2\x1f<sort>\x1f<tenant>\x1f<value>"
+                STANDARD.encode(format!("v2\x1f{}\x1f{}\x1f{}", sort, tenant_id, value))
+            }
+            _ => STANDARD.encode(format!("{}:{}", tenant_id, value)),
+        }
     }
 
     /// Decodes a cursor to its original value
     pub fn decode_cursor(cursor: &str) -> Result<String, String> {
-        let decoded = STANDARD
+        Ok(Self::decode_cursor_with_sort(cursor, None)?.0)
+    }
+
+    /// Decodes a cursor and validates the embedded sort key against the expected ordering.
+    /// Returns the decoded value and the embedded sort key (if any).
+    ///
+    /// Legacy cursors without a sort key are accepted (missing sort key is treated as
+    /// "unspecified"). A cursor whose sort key does not match the expected ordering is
+    /// rejected with a clear error.
+    pub fn decode_cursor_with_sort(
+        cursor: &str,
+        expected_sort: Option<&str>,
+    ) -> Result<(String, Option<String>), String> {
+        let decoded_bytes = STANDARD
             .decode(cursor)
             .map_err(|_| INVALID_CURSOR_ERROR.to_string())?;
-        String::from_utf8(decoded).map_err(|_| "Cursor contains invalid UTF-8".to_string())
+        let decoded = String::from_utf8(decoded_bytes)
+            .map_err(|_| "Cursor contains invalid UTF-8".to_string())?;
+
+        if let Some(rest) = decoded.strip_prefix("v2\x1f") {
+            let mut parts = rest.splitn(2, '\x1f');
+            let sort_key = parts.next().unwrap_or_default().to_string();
+            let value = parts
+                .next()
+                .ok_or_else(|| INVALID_CURSOR_ERROR.to_string())?
+                .to_string();
+            if let Some(expected) = expected_sort {
+                if sort_key != expected {
+                    return Err(format!(
+                        "cursor sort key mismatch: expected '{}', got '{}'",
+                        expected, sort_key
+                    ));
+                }
+            }
+            return Ok((value, Some(sort_key)));
+        }
+
+        // Legacy cursor: no sort key embedded.
+        Ok((decoded, None))
     }
 
     /// Decodes a tenant-scoped cursor, verifying that the tenant embedded in the
@@ -106,7 +184,39 @@ impl CursorPagination {
     /// Returns the invalid-cursor error on any mismatch so that a cursor from
     /// one tenant is never silently used to return another tenant's page.
     pub fn decode_tenant_cursor(cursor: &str, request_tenant: &str) -> Result<String, String> {
-        let decoded = Self::decode_cursor(cursor)?;
+        Self::decode_tenant_cursor_with_sort(cursor, request_tenant, None)
+    }
+
+    /// Decodes a tenant-scoped cursor, validating tenant ownership and (when present)
+    /// the embedded sort key against the expected ordering.
+    pub fn decode_tenant_cursor_with_sort(
+        cursor: &str,
+        request_tenant: &str,
+        expected_sort: Option<&str>,
+    ) -> Result<String, String> {
+        let (decoded, sort_key) = Self::decode_cursor_with_sort(cursor, None)?;
+        // Validate sort key against the payload (v2 carries it; legacy is unspecified).
+        if let (Some(expected), Some(actual)) = (expected_sort, sort_key.as_deref()) {
+            if actual != expected {
+                return Err(format!(
+                    "cursor sort key mismatch: expected '{}', got '{}'",
+                    expected, actual
+                ));
+            }
+        }
+
+        // v2 tenant envelope stores "tenant\x1fvalue" as the value when sort is present.
+        if sort_key.is_some() {
+            let (cursor_tenant, value) = decoded
+                .split_once('\x1f')
+                .ok_or_else(|| INVALID_CURSOR_ERROR.to_string())?;
+            if cursor_tenant != request_tenant {
+                return Err(INVALID_CURSOR_ERROR.to_string());
+            }
+            return Ok(value.to_string());
+        }
+
+        // Legacy tenant cursor format: "tenant:value"
         let (cursor_tenant, value) = decoded
             .split_once(':')
             .ok_or_else(|| INVALID_CURSOR_ERROR.to_string())?;
@@ -150,9 +260,7 @@ impl CursorPagination {
         let end = self.offset_hint() + item_count as i64;
 
         match total_count {
-            Some(total) => format!(
-                "Showing items {start} to {end} of {total} total results."
-            ),
+            Some(total) => format!("Showing items {start} to {end} of {total} total results."),
             None => format!("Showing items {start} to {end}."),
         }
     }
@@ -264,21 +372,34 @@ mod tests {
     #[test]
     fn test_empty_page_has_no_next_cursor() {
         let empty: Vec<String> = Vec::new();
-        let next = CursorPagination::next_cursor(empty.last(), |v| {
-            CursorPagination::encode_cursor(v)
-        });
+        let next =
+            CursorPagination::next_cursor(empty.last(), |v| CursorPagination::encode_cursor(v));
         assert!(next.is_none());
     }
 
     #[test]
     fn test_non_empty_page_has_next_cursor() {
         let rows = vec!["transaction:1".to_string()];
-        let next = CursorPagination::next_cursor(rows.last(), |v| {
-            CursorPagination::encode_cursor(v)
-        });
-        assert_eq!(
-            next,
-            Some(CursorPagination::encode_cursor("transaction:1"))
-        );
+        let next =
+            CursorPagination::next_cursor(rows.last(), |v| CursorPagination::encode_cursor(v));
+        assert_eq!(next, Some(CursorPagination::encode_cursor("transaction:1")));
+    }
+
+    #[test]
+    fn test_cursor_sort_key_mismatch_rejected() {
+        let encoded = CursorPagination::encode_cursor_with_sort("tx:1", Some("created_at:desc"));
+        let err = CursorPagination::decode_cursor_with_sort(&encoded, Some("created_at:asc"))
+            .unwrap_err();
+        assert!(err.contains("sort key mismatch"));
+    }
+
+    #[test]
+    fn test_legacy_cursor_without_sort_key_still_decodes() {
+        // Legacy cursor minted without a sort key must still decode when a sort is requested.
+        let legacy = CursorPagination::encode_cursor("tx:1");
+        let (value, sort_key) =
+            CursorPagination::decode_cursor_with_sort(&legacy, Some("created_at:asc")).unwrap();
+        assert_eq!(value, "tx:1");
+        assert!(sort_key.is_none());
     }
 }
