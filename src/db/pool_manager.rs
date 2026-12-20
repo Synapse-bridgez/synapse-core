@@ -15,11 +15,14 @@ const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// maximum, and the original `sqlx` error as the `source`.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "failed to acquire a database connection after waiting {waited:?}      (max_connections={max_connections}): {source}"
+    "failed to acquire a database connection after waiting {waited:?} (pool_size={pool_size}, pool_idle={pool_idle}, max_connections={max_connections}, acquire_timeout={acquire_timeout:?}): {source}"
 )]
 pub struct PoolAcquireError {
     pub waited: Duration,
+    pub pool_size: u32,
+    pub pool_idle: u32,
     pub max_connections: u32,
+    pub acquire_timeout: Duration,
     #[source]
     pub source: sqlx::Error,
 }
@@ -31,11 +34,34 @@ pub async fn acquire_with_context(
     pool: &PgPool,
 ) -> Result<PoolConnection<Postgres>, PoolAcquireError> {
     let started = Instant::now();
-    pool.acquire().await.map_err(|source| PoolAcquireError {
-        waited: started.elapsed(),
-        max_connections: pool.options().get_max_connections(),
-        source,
-    })
+    match pool.acquire().await {
+        Ok(conn) => Ok(conn),
+        Err(source) => {
+            let waited = started.elapsed();
+            let pool_size = pool.size();
+            let pool_idle = pool.num_idle() as u32;
+            let max_connections = pool.options().get_max_connections();
+            let acquire_timeout = ACQUIRE_TIMEOUT;
+            if matches!(source, sqlx::Error::PoolTimedOut) {
+                tracing::warn!(
+                    pool_size = pool_size,
+                    pool_idle = pool_idle,
+                    pool_max = max_connections,
+                    acquire_timeout_ms = acquire_timeout.as_millis() as u64,
+                    waited_ms = waited.as_millis() as u64,
+                    "Database connection acquisition timed out"
+                );
+            }
+            Err(PoolAcquireError {
+                waited,
+                pool_size,
+                pool_idle,
+                max_connections,
+                acquire_timeout,
+                source,
+            })
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -262,5 +288,40 @@ mod tests {
             first, second,
             "two calls within the cache window must return the same snapshot"
         );
+    }
+
+    #[tokio::test]
+    async fn acquire_timeout_reports_pool_stats() {
+        let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {
+            "postgres://synapse:synapse@localhost:5432/synapse_test".to_string()
+        });
+
+        let pool = match sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(Duration::from_millis(50))
+            .connect(&database_url)
+            .await
+        {
+            Ok(pool) => pool,
+            Err(_) => {
+                eprintln!("skipping acquire_timeout_reports_pool_stats: database not reachable");
+                return;
+            }
+        };
+
+        // Hold the only connection so the next acquire times out.
+        let _held = pool.acquire().await.expect("acquire initial connection");
+
+        let err = acquire_with_context(&pool)
+            .await
+            .expect_err("expected acquire timeout");
+
+        let msg = err.to_string();
+        assert!(msg.contains("pool_size="), "error should include pool_size: {msg}");
+        assert!(msg.contains("pool_idle="), "error should include pool_idle: {msg}");
+        assert!(msg.contains("max_connections=1"), "error should include max_connections: {msg}");
+        assert!(msg.contains("acquire_timeout="), "error should include acquire_timeout: {msg}");
+        assert_eq!(err.max_connections, 1);
+        assert_eq!(err.pool_idle, 0);
     }
 }

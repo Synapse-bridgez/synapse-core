@@ -12,12 +12,12 @@ The feature flags system allows toggling functionality at runtime without redepl
    - `feature_flag_audit_logs` — append-only history of flag changes
 
 2. **FeatureFlagService** (`src/services/feature_flags.rs`)
-   - Holds a `sqlx::PgPool` plus an in-process snapshot cache
-     (`Arc<RwLock<HashMap<String, FlagSnapshotEntry>>>`)
-   - Flag checks are served from the snapshot, not from a per-call query
-   - The snapshot is refreshed from the database every `FLAG_REFRESH_INTERVAL`
-     (currently 30s) and eagerly after writes made through the service
-   - See [Read path and caching](#read-path-and-caching) for details
+   - Holds a `sqlx::PgPool` and a bounded in-memory TTL cache for flag lookups
+   - Cache key: flag name. On a cache miss (or expired entry) the service reads that flag from the database and caches the result
+   - Cache TTL is configurable via `FEATURE_FLAG_CACHE_TTL_SECS` (default: `30` seconds)
+   - Maximum cache size is configurable via `FEATURE_FLAG_CACHE_MAX_ENTRIES` (default: `1024`); when full, expired/old entries are evicted
+   - Flag updates (`update` / `update_rollout_percentage`) invalidate the cached entry for that flag so writes are visible immediately
+   - `get_all_flags()` / `get_all()` read from the database (admin/listing path)
 
 3. **Admin handlers** (`src/handlers/admin/mod.rs`)
    - `get_flags` — list flags (`GET /admin/flags`)

@@ -69,6 +69,8 @@ pub struct AppState {
     pub metrics_handle: crate::metrics::MetricsHandle,
     /// Admission-controlled pool capping concurrent WebSocket connections.
     pub ws_connection_pool: Arc<crate::ws::connection_pool::ConnectionPool>,
+    /// Batched audit log writer (flushes on size/time trigger and on shutdown).
+    pub audit_log_batcher: Arc<crate::db::audit::AuditLogBatcher>,
 }
 
 impl AppState {
@@ -105,6 +107,10 @@ impl AppState {
         let (tx, _) = broadcast::channel(100);
         let _asset_cache =
             AssetCache::start(pool.clone(), std::time::Duration::from_secs(300)).await;
+        let audit_log_batcher = Arc::new(crate::db::audit::AuditLogBatcher::new(
+            Arc::new(crate::db::audit::PgAuditLogSink::new(pool.clone())),
+            100,
+        ));
         Self {
             db: pool.clone(),
             pool_manager: crate::db::pool_manager::PoolManager::new(database_url, None, 10)
@@ -117,6 +123,7 @@ impl AppState {
             readiness: ReadinessState::new(),
             tx_broadcast: tx,
             query_cache: QueryCache::new("redis://localhost:6379").await.unwrap(),
+            audit_log_batcher,
             allowed_ips: crate::config::AllowedIps::Any,
             trusted_proxy_depth: 1,
             profiling_manager: ProfilingManager::new(),

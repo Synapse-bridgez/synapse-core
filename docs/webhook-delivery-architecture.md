@@ -108,7 +108,15 @@ Per-endpoint, `max_delivery_rate` requests per 60s window, tracked via `webhook_
 
 ## Failure logs
 
-A delivery that fails for any reason (transport error, timeout, or a non-2xx response) is logged by `handle_failure` in `src/services/webhook_dispatcher.rs`. Each failure line carries `delivery_id` (the `webhook_deliveries.id`, which is also the id the DLQ replay endpoint takes), `endpoint_id`, the attempt number and `response_status` (empty when the request got no response). Search the logs for the `delivery_id` to follow one delivery from its first failure to the DLQ.
+A delivery that fails for any reason (transport error, timeout, or a non-2xx response) is logged by `handle_failure` in `src/services/webhook_dispatcher.rs`. Search the logs for the `delivery_id` to follow one delivery from its first failure to the DLQ.
+
+| Field | Description |
+|---|---|
+| `delivery_id` | `webhook_deliveries.id` (also the id accepted by the DLQ replay endpoint) |
+| `endpoint_id` | Owning endpoint id |
+| `target` | Redacted destination (`scheme://host[:port]/path` only; query/fragment stripped to avoid leaking secrets) |
+| `attempt` / `attempt_count` | Attempt number for the failure |
+| `response_status` | HTTP status code when a response was received (`None`/absent when the request never got a response) |
 
 ## DLQ replay
 

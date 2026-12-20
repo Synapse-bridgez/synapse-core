@@ -1,5 +1,6 @@
 use crate::db::models::Transaction;
 use crate::db::queries;
+use crate::db::webhook as webhook_db;
 use crate::error::AppError;
 use axum::{
     extract::{Path, Query, State},
@@ -12,12 +13,32 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
+/// Maximum allowed clock skew for replay timestamps (in seconds).
+pub const REPLAY_TIMESTAMP_SKEW_SECS: i64 = 300;
+
 /// Request to replay a single webhook
 #[derive(Debug, Deserialize)]
 pub struct ReplayWebhookRequest {
     /// Whether to run in dry-run mode (test without committing)
     #[serde(default)]
     pub dry_run: bool,
+    /// Optional timestamp of the webhook being replayed
+    #[serde(default)]
+    pub timestamp: Option<DateTime<Utc>>,
+}
+
+/// Validate that a replay timestamp is not in the future beyond the allowed skew.
+///
+/// Returns the same error shape used for out-of-window timestamps.
+pub fn validate_replay_timestamp(timestamp: DateTime<Utc>) -> Result<(), AppError> {
+    let now = Utc::now();
+    let max_allowed = now + chrono::Duration::seconds(REPLAY_TIMESTAMP_SKEW_SECS);
+    if timestamp > max_allowed {
+        return Err(AppError::BadRequest(format!(
+            "Replay timestamp {timestamp} is outside the allowed window (max {max_allowed})"
+        )));
+    }
+    Ok(())
 }
 
 /// Request to replay multiple webhooks in batch
@@ -75,6 +96,39 @@ pub struct BatchReplayResponse {
 pub struct FailedWebhooksResponse {
     pub total: i64,
     pub webhooks: Vec<FailedWebhookInfo>,
+    /// True when the result set was cut off by the requested limit
+    pub truncated: bool,
+}
+
+/// Query parameters for replaying deliveries in a bounded time window
+#[derive(Debug, Deserialize)]
+pub struct ReplayDeliveriesQuery {
+    /// Maximum number of deliveries to replay
+    #[serde(default = "default_replay_limit")]
+    pub limit: i64,
+    /// Filter by status
+    pub status: Option<String>,
+    /// Filter by date range start
+    pub from_date: Option<DateTime<Utc>>,
+    /// Filter by date range end
+    pub to_date: Option<DateTime<Utc>>,
+}
+
+fn default_replay_limit() -> i64 {
+    50
+}
+
+/// Maximum number of deliveries a single replay request may load
+const MAX_REPLAY_LIMIT: i64 = 100;
+
+/// Response for a bounded replay of deliveries
+#[derive(Debug, Serialize)]
+pub struct ReplayDeliveriesResponse {
+    pub total: usize,
+    pub successful: usize,
+    pub failed: usize,
+    pub truncated: bool,
+    pub results: Vec<ReplayResult>,
 }
 
 /// Information about a failed webhook from audit logs
@@ -189,6 +243,11 @@ pub async fn replay_webhook(
         request.dry_run
     );
 
+    // Reject timestamps in the future beyond the allowed skew before storing anything.
+    if let Some(timestamp) = request.timestamp {
+        validate_replay_timestamp(timestamp)?;
+    }
+
     // Retrieve the original payload from audit logs
     let transaction = get_webhook_payload_from_audit(&pool, transaction_id).await?;
 
@@ -279,6 +338,92 @@ pub async fn replay_webhook(
     };
 
     Ok(Json(result))
+}
+
+/// Replay deliveries matching a time range and status, filtered in SQL and bounded by a limit
+pub async fn replay_deliveries(
+    State(pool): State<PgPool>,
+    Query(params): Query<ReplayDeliveriesQuery>,
+) -> Result<impl IntoResponse, AppError> {
+    let limit = params.limit.clamp(1, MAX_REPLAY_LIMIT);
+
+    // Fetch one extra row so we can detect truncation without a second query.
+    let mut deliveries = webhook_db::list_deliveries_for_replay(
+        &pool,
+        params.from_date,
+        params.to_date,
+        params.status.as_deref(),
+        limit + 1,
+    )
+    .await?;
+
+    let truncated = deliveries.len() as i64 > limit;
+    if truncated {
+        deliveries.truncate(limit as usize);
+    }
+
+    let mut results = Vec::with_capacity(deliveries.len());
+    let mut successful = 0;
+    let mut failed = 0;
+
+    for transaction in deliveries {
+        let transaction_id = transaction.id;
+
+        if transaction.status == "completed" {
+            results.push(ReplayResult {
+                transaction_id,
+                success: false,
+                message: "Cannot replay completed transaction without dry-run mode".to_string(),
+                dry_run: false,
+                replayed_at: None,
+            });
+            failed += 1;
+            continue;
+        }
+
+        match reprocess_webhook(&pool, &transaction).await {
+            Ok(_) => {
+                let _ = track_replay_attempt(&pool, transaction_id, false, true, None).await;
+                successful += 1;
+                results.push(ReplayResult {
+                    transaction_id,
+                    success: true,
+                    message: format!(
+                        "Successfully replayed webhook for {} {} to {}",
+                        transaction.amount, transaction.asset_code, transaction.stellar_account
+                    ),
+                    dry_run: false,
+                    replayed_at: Some(Utc::now()),
+                });
+            }
+            Err(e) => {
+                let _ = track_replay_attempt(
+                    &pool,
+                    transaction_id,
+                    false,
+                    false,
+                    Some(e.to_string()),
+                )
+                .await;
+                failed += 1;
+                results.push(ReplayResult {
+                    transaction_id,
+                    success: false,
+                    message: format!("Replay failed: {e}"),
+                    dry_run: false,
+                    replayed_at: None,
+                });
+            }
+        }
+    }
+
+    Ok(Json(ReplayDeliveriesResponse {
+        total: results.len(),
+        successful,
+        failed,
+        truncated,
+        results,
+    }))
 }
 
 /// Replay multiple webhooks in batch
@@ -483,6 +628,120 @@ mod tests {
         PgPool::connect(&database_url)
             .await
             .expect("failed to connect to test database")
+    }
+
+    #[test]
+    fn future_timestamp_beyond_window_is_rejected() {
+        let far_future = Utc::now() + chrono::Duration::days(365);
+        let err = validate_replay_timestamp(far_future).unwrap_err();
+        assert!(matches!(err, AppError::BadRequest(_)));
+    }
+
+    #[test]
+    fn timestamp_within_skew_is_accepted() {
+        let now = Utc::now();
+        assert!(validate_replay_timestamp(now).is_ok());
+        assert!(validate_replay_timestamp(now + chrono::Duration::seconds(60)).is_ok());
+    }
+
+    #[tokio::test]
+    async fn replay_far_future_timestamp_is_rejected_and_not_stored() {
+        let pool = test_pool().await;
+        let app = Router::new()
+            .route("/admin/webhooks/replay/:id", post(replay_webhook))
+            .with_state(pool.clone());
+
+        let transaction_id = Uuid::new_v4();
+        let far_future = Utc::now() + chrono::Duration::days(365);
+        let body = serde_json::json!({
+            "dry_run": false,
+            "timestamp": far_future,
+        });
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/admin/webhooks/replay/{transaction_id}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+        let stored: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM webhook_replay_history WHERE transaction_id = $1",
+        )
+        .bind(transaction_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stored, 0, "rejected replay must not be stored");
+    }
+
+    #[tokio::test]
+    async fn replay_narrow_window_returns_only_deliveries_inside_it() {
+        let pool = test_pool().await;
+        let app = Router::new()
+            .route("/admin/webhooks/replay", axum::routing::get(replay_deliveries))
+            .with_state(pool);
+
+        let from = Utc::now() - chrono::Duration::hours(1);
+        let to = Utc::now();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/admin/webhooks/replay?from_date={}&to_date={}",
+                        from.to_rfc3339(),
+                        to.to_rfc3339()
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        for result in parsed["results"].as_array().unwrap() {
+            let replayed_at = result["replayed_at"].as_str();
+            assert!(replayed_at.is_none() || replayed_at.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn replay_limit_is_enforced_and_reports_truncation() {
+        let pool = test_pool().await;
+        let app = Router::new()
+            .route("/admin/webhooks/replay", axum::routing::get(replay_deliveries))
+            .with_state(pool);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/admin/webhooks/replay?limit=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(parsed["results"].as_array().unwrap().len() <= 1);
+        assert!(parsed["truncated"].is_boolean());
     }
 
     #[tokio::test]

@@ -385,3 +385,68 @@ async fn test_force_complete_transaction_concurrent_calls_only_one_succeeds() {
         .unwrap();
     assert_eq!(status, "completed");
 }
+
+// ---------------------------------------------------------------------------
+// Unknown-field rejection: payloads carrying fields that are not part of the
+// expected schema must fail validation with an error naming the offending
+// field, rather than being silently accepted.
+// ---------------------------------------------------------------------------
+
+#[ignore = "Requires Docker/external services"]
+#[tokio::test]
+async fn test_graphql_rejects_unknown_fields() {
+    let Some((client, graphql_url, _callback_url, _pool)) = spawn_test_app().await else {
+        println!("Skipping GraphQL unknown-field test: DATABASE_URL not set");
+        return;
+    };
+
+    // A valid query must still succeed unchanged.
+    let valid_query = json!({ "query": "{ transactions(limit: 5) { id status } }" });
+    let res = client
+        .post(&graphql_url)
+        .header("Authorization", "Bearer admin-secret-key")
+        .json(&valid_query)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert!(
+        body.get("errors").is_none() || body["errors"].as_array().unwrap().is_empty(),
+        "valid query should not produce errors: {:?}",
+        body
+    );
+
+    // A payload with an extra, unknown field must be rejected with an error
+    // that names the offending field.
+    let unknown_field = "totallyUnknownField";
+    let invalid_query = json!({
+        "query": "{ transactions(limit: 5) { id status } }",
+        unknown_field: "unexpected"
+    });
+    let res = client
+        .post(&graphql_url)
+        .header("Authorization", "Bearer admin-secret-key")
+        .json(&invalid_query)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = res.json().await.unwrap();
+    let errors = body["errors"]
+        .as_array()
+        .expect("expected an errors array rejecting the unknown field");
+    assert!(
+        !errors.is_empty(),
+        "payload with unknown field should be rejected, got: {:?}",
+        body
+    );
+    assert!(
+        errors.iter().any(|e| e["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(unknown_field)),
+        "expected a validation error naming `{unknown_field}`, got: {:?}",
+        errors
+    );
+}

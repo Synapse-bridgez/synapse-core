@@ -113,6 +113,11 @@ cargo test --bin synapse-core stellar::client::tests::test_circuit_breaker
 | Half-Open | The probe succeeds                                 | Closed (failure count, `opened_at` and `last_error` are cleared) |
 | Half-Open | The probe fails                                    | Open (`opened_at` is reset, so a new `reset_timeout` starts) |
 
+When the breaker is open (or re-opened after a failed half-open probe), the
+returned error includes the last triggering failure message. The breaker also
+stores `last_error` and `opened_at` in its in-memory state (and persisted Redis
+state) so operators can see why the circuit opened.
+
 ### How the probe works
 
 - There is no separate probe request. The first call that arrives after the reset timeout moves the breaker to Half-Open and is executed as the probe.
@@ -178,3 +183,7 @@ This allows the application to:
 | Half-open probe fails | `CircuitBreakerError::ProbeFailed`, with the probe's error as its `source()` |
 
 A failed half-open probe is still recorded and re-opens the breaker exactly as before; only the error returned changes. Callers can downcast to `CircuitBreakerError` to tell "the breaker is open" apart from "the downstream failed", and walk `source()` on `ProbeFailed` for the downstream cause.
+
+### Observability
+
+The generic Redis-backed breaker emits the `circuit_breaker_opened_total` counter (registered in `src/metrics.rs`) each time it transitions into the `Open` state. The metric is labeled with `breaker_name` (the `service_name` passed to the constructor) so dashboards can break down trips by dependency. It is incremented exactly once per `Closed -> Open` or `HalfOpen -> Open` transition (not on repeated calls while already open).

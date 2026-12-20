@@ -43,50 +43,61 @@ impl Job for BackupVerificationJob {
         tracing::info!("Starting weekly backup verification job");
         let started = Instant::now();
 
-        let result = match self.backup_service.list_backups().await {
-            Ok(backups) => match backups.first() {
-                Some(latest) => {
-                    tracing::info!("Verifying latest backup: {}", latest.filename);
-                    match self
-                        .backup_service
-                        .verify_backup_checksum(&latest.filename)
-                        .await
-                    {
-                        Ok(metadata) => {
-                            tracing::info!(
-                                "Backup verification succeeded: filename={}, checksum={}, \
-                                 size_bytes={}",
-                                metadata.filename,
-                                metadata.checksum,
-                                metadata.size_bytes
-                            );
-                            "success"
-                        }
-                        Err(e) => {
-                            tracing::error!(
-                                "Backup verification FAILED for {}: {e:#}",
-                                latest.filename
-                            );
-                            "failure"
+        let (result, failure): (&str, Option<Box<dyn std::error::Error + Send + Sync>>) =
+            match self.backup_service.list_backups().await {
+                Ok(backups) => match backups.first() {
+                    Some(latest) => {
+                        tracing::info!("Verifying latest backup: {}", latest.filename);
+                        match self
+                            .backup_service
+                            .verify_backup_checksum(&latest.filename)
+                            .await
+                        {
+                            Ok(metadata) => {
+                                tracing::info!(
+                                    "Backup verification succeeded: filename={}, checksum={}, \
+                                     size_bytes={}",
+                                    metadata.filename,
+                                    metadata.checksum,
+                                    metadata.size_bytes
+                                );
+                                ("success", None)
+                            }
+                            Err(e) => {
+                                tracing::error!(
+                                    "Backup verification FAILED for {}: {e:#}",
+                                    latest.filename
+                                );
+                                (
+                                    "failure",
+                                    Some(format!(
+                                        "backup verification failed for {}: {e:#}",
+                                        latest.filename
+                                    )
+                                    .into()),
+                                )
+                            }
                         }
                     }
+                    None => {
+                        tracing::warn!("No backups found for verification");
+                        ("no_backups", None)
+                    }
+                },
+                Err(e) => {
+                    tracing::error!("Failed to list backups: {e:#}");
+                    ("failure", Some(format!("failed to list backups: {e:#}").into()))
                 }
-                None => {
-                    tracing::warn!("No backups found for verification");
-                    "no_backups"
-                }
-            },
-            Err(e) => {
-                tracing::error!("Failed to list backups: {}", e);
-                "failure"
-            }
-        };
+            };
 
         crate::metrics::backup_verification_total()
             .add(1, &[opentelemetry::KeyValue::new("result", result)]);
         crate::metrics::backup_verification_duration_ms()
             .record(started.elapsed().as_secs_f64() * 1000.0, &[]);
 
+        if let Some(err) = failure {
+            return Err(err);
+        }
         Ok(())
     }
 }
@@ -109,6 +120,32 @@ mod tests {
             None,
         ));
         (service, dir)
+    }
+
+    /// #1779: a backup whose checksum file is missing must fail verification
+    /// and the failure must be visible in the job result (carrying the IO error).
+    #[tokio::test]
+    async fn missing_checksum_file_is_reported_as_failure() {
+        let (service, dir) = service_with_temp_dir().await;
+        let filename = "backup_hourly_20260101_000000.sql.gz";
+        tokio::fs::write(dir.path().join(filename), b"data")
+            .await
+            .unwrap();
+        // No checksum/.meta file.
+
+        let job = BackupVerificationJob::new(service.clone());
+        let err = job
+            .execute()
+            .await
+            .expect_err("missing checksum file must fail verification");
+        let message = format!("{err:#}");
+        let lower = message.to_lowercase();
+        assert!(
+            lower.contains("no such file")
+                || lower.contains("not found")
+                || lower.contains("failed to read metadata"),
+            "error should carry the underlying IO error, got: {message}"
+        );
     }
 
     /// #1706: a backup whose checksum/metadata file cannot be read must fail
@@ -148,10 +185,8 @@ mod tests {
             .unwrap();
 
         let job = BackupVerificationJob::new(service.clone());
-        // execute() itself always returns Ok (the job never propagates a
-        // corruption as a scheduler-level failure — see backup_verification_total
-        // for the outcome signal); assert on the underlying verification
-        // call directly so this test fails loudly if detection breaks.
+        // The job must surface the failure in its returned result and in
+        // metrics (see backup_verification_total).
         let result = service.verify_backup_checksum(&metadata.filename).await;
         let err = result.expect_err("corrupted backup must fail checksum verification");
         let mismatch = err
@@ -161,7 +196,7 @@ mod tests {
         assert_eq!(mismatch.expected_checksum, metadata.checksum);
         assert_ne!(mismatch.actual_checksum, metadata.checksum);
         assert!(!mismatch.actual_checksum.is_empty());
-        job.execute().await.unwrap();
+        job.execute().await.expect_err("corrupted backup must fail the job");
     }
 
     /// Corrupted fixture (no pg_dump/Postgres needed): the structured

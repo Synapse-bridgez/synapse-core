@@ -130,22 +130,28 @@ fn rejection(status: StatusCode, error: WebhookSecurityError) -> Response {
 
 /// Rejects a request that carries no `X-Webhook-Signature` header.
 ///
-/// The response is a 401 built from [`AuthError::InvalidCredentials`] (the
-/// auth-layer variant that maps to 401) so the rejection flows through the
-/// existing error path in `middleware::error_enrichment`, which adds the
-/// `request_id` to the JSON body. The handler is never invoked.
+/// Returns 401 with a body that names the missing header. The handler is
+/// never invoked.
 fn missing_signature_rejection() -> Response {
-    let error = AuthError::InvalidCredentials("missing X-Webhook-Signature header".to_string());
-    tracing::warn!(
-        error = %error,
-        code = error.code(),
-        "webhook_signature: rejected inbound anchor request without signature header"
-    );
+    tracing::warn!("webhook_signature: rejected inbound anchor request without signature header");
     (
-        StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::UNAUTHORIZED),
-        Json(json!({ "error": error.to_string(), "code": error.code() })),
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "error": "missing X-Webhook-Signature header" })),
     )
         .into_response()
+}
+
+/// Returns true when a signature header is present but not a valid
+/// `sha256=<hex>` value. Malformed headers are client errors (400), distinct
+/// from a well-formed signature that does not verify (401).
+fn is_malformed_signature(signature: &str) -> bool {
+    let Some(hex_sig) = signature.strip_prefix("sha256=") else {
+        return true;
+    };
+    if hex_sig.is_empty() {
+        return true;
+    }
+    hex::decode(hex_sig).is_err()
 }
 
 /// Verifies `X-Webhook-Timestamp` + `X-Webhook-Signature` against the
@@ -182,14 +188,33 @@ pub async fn verify_anchor_signature(
         }
     };
 
-    let signature = match req
-        .headers()
-        .get(SIGNATURE_HEADER)
-        .and_then(|v| v.to_str().ok())
-    {
-        Some(v) => v.to_string(),
+    let signature = match req.headers().get(SIGNATURE_HEADER) {
+        Some(v) => match v.to_str() {
+            Ok(s) => s.to_string(),
+            Err(_) => {
+                tracing::warn!(
+                    "webhook_signature: rejected inbound anchor request with malformed signature header"
+                );
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "malformed X-Webhook-Signature header" })),
+                )
+                    .into_response();
+            }
+        },
         None => return missing_signature_rejection(),
     };
+
+    if is_malformed_signature(&signature) {
+        tracing::warn!(
+            "webhook_signature: rejected inbound anchor request with malformed signature header"
+        );
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "malformed X-Webhook-Signature header" })),
+        )
+            .into_response();
+    }
 
     if let Err(e) =
         validate_timestamp_within(&timestamp, WebhookSignatureConfig::current().replay_window_secs)
@@ -302,6 +327,14 @@ mod tests {
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
+    #[test]
+    fn malformed_signature_detection() {
+        assert!(is_malformed_signature("not-a-signature"));
+        assert!(is_malformed_signature("sha256="));
+        assert!(is_malformed_signature("sha256=zzzz-not-hex"));
+        assert!(!is_malformed_signature("sha256=deadbeef"));
+    }
+
     #[tokio::test]
     #[ignore = "Requires DATABASE_URL"]
     async fn rejects_missing_signature_header() {
@@ -314,6 +347,21 @@ mod tests {
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires DATABASE_URL"]
+    async fn rejects_malformed_signature_header() {
+        let app = test_app("s3cr3t").await;
+        let req = Request::builder()
+            .method("POST")
+            .uri("/callback")
+            .header(TIMESTAMP_HEADER, now_secs().to_string())
+            .header(SIGNATURE_HEADER, "not-valid-hex")
+            .body(Body::from("{}"))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

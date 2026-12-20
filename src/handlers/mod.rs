@@ -12,6 +12,7 @@ pub mod stats;
 pub mod v1;
 pub mod v2;
 pub mod webhook;
+pub mod webhook_legacy;
 pub mod ws;
 pub mod ws_error;
 
@@ -47,12 +48,14 @@ impl HealthChecker {
     /// # Non-fatal behavior
     /// Gracefully degrades if database operations fail; returns "disconnected"
     /// status rather than panicking.
-    pub async fn check_db(pool: &sqlx::PgPool) -> (String, DbPoolStats, StatusCode) {
+    pub async fn check_db(pool: &sqlx::PgPool) -> (String, DbPoolStats, StatusCode, Option<u64>) {
         // Check database connectivity with SELECT 1 query
+        let start = std::time::Instant::now();
         let db_status = match sqlx::query("SELECT 1").execute(pool).await {
             Ok(_) => "connected",
             Err(_) => "disconnected",
         };
+        let db_latency_ms = Some(start.elapsed().as_millis() as u64);
 
         // Gather pool statistics
         let active_connections = pool.size();
@@ -73,7 +76,7 @@ impl HealthChecker {
             StatusCode::SERVICE_UNAVAILABLE
         };
 
-        (db_status.to_string(), pool_stats, status_code)
+        (db_status.to_string(), pool_stats, status_code, db_latency_ms)
     }
 }
 
@@ -166,7 +169,7 @@ pub async fn ready(State(state): State<ApiState>) -> Result<impl IntoResponse, A
 )]
 pub async fn health(State(state): State<ApiState>) -> Result<impl IntoResponse, AppError> {
     // Use HealthChecker to check database connectivity and gather pool stats
-    let (db_status, pool_stats, db_status_code) =
+    let (db_status, pool_stats, db_status_code, db_latency_ms) =
         HealthChecker::check_db(&state.app_state.db).await;
 
     let pending_queue_depth = state
@@ -187,6 +190,7 @@ pub async fn health(State(state): State<ApiState>) -> Result<impl IntoResponse, 
         },
         version: "0.1.0".to_string(),
         db: db_status,
+        db_latency_ms,
         db_pool: pool_stats,
         pending_queue_depth,
         current_batch_size,
@@ -231,6 +235,8 @@ pub struct HealthStatus {
     pub version: String,
     /// Database connection status: "connected" or "disconnected"
     pub db: String,
+    /// Database round-trip latency in milliseconds for the health probe.
+    pub db_latency_ms: Option<u64>,
     /// Database connection pool utilization and limits
     pub db_pool: DbPoolStats,
     /// Number of pending tasks in the queue; high values may indicate overload

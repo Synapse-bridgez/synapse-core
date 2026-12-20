@@ -1,7 +1,7 @@
 use axum::{
-    http::{HeaderName, HeaderValue, Request},
+    http::{HeaderName, HeaderValue, Request, StatusCode},
     middleware::Next,
-    response::Response as AxumResponse,
+    response::{IntoResponse, Response as AxumResponse},
 };
 use std::str::FromStr;
 
@@ -71,6 +71,46 @@ pub async fn v2_version_middleware<B>(req: Request<B>, next: Next<B>) -> AxumRes
     inject_api_version_header(SUPPORTED_VERSIONS[1], req, next).await
 }
 
+/// Extracts the version segment from a request path, if present.
+///
+/// Returns `None` when the path has no version segment (e.g. `/` or `/health`),
+/// so those requests keep their existing behaviour.
+fn parse_version_segment(path: &str) -> Option<&str> {
+    let segment = path.trim_start_matches('/').split('/').next()?;
+    if segment.is_empty() {
+        return None;
+    }
+    // Only treat segments that look like a version (e.g. `v1`, `v3`) as versions.
+    if segment.starts_with('v') && segment[1..].chars().all(|c| c.is_ascii_digit()) {
+        Some(segment)
+    } else {
+        None
+    }
+}
+
+/// Builds the 4xx response returned for an unsupported API version.
+fn unsupported_version_response(version: &str) -> AxumResponse {
+    let supported = SUPPORTED_VERSIONS.join(", ");
+    (
+        StatusCode::BAD_REQUEST,
+        format!("Unsupported API version '{version}'. Supported versions: {supported}"),
+    )
+        .into_response()
+}
+
+/// Middleware that rejects requests targeting an unsupported API version.
+///
+/// Requests without a version segment are passed through unchanged.
+pub async fn reject_unsupported_version<B>(req: Request<B>, next: Next<B>) -> AxumResponse {
+    if let Some(version) = parse_version_segment(req.uri().path()) {
+        match version {
+            "v1" | "v2" => {}
+            other => return unsupported_version_response(other),
+        }
+    }
+    next.run(req).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -112,5 +152,32 @@ mod tests {
             assert!(is_supported_version(version));
         }
         assert!(!is_supported_version("v3"));
+    }
+
+    #[test]
+    fn parse_version_segment_extracts_versions() {
+        assert_eq!(parse_version_segment("/v1/users"), Some("v1"));
+        assert_eq!(parse_version_segment("/v2/users/1"), Some("v2"));
+        assert_eq!(parse_version_segment("/v3/users"), Some("v3"));
+        assert_eq!(parse_version_segment("/"), None);
+        assert_eq!(parse_version_segment("/health"), None);
+    }
+
+    #[test]
+    fn unsupported_version_response_is_4xx_and_lists_supported_versions() {
+        let response = unsupported_version_response("v3");
+        assert!(response.status().is_client_error());
+        let body = String::from_utf8_lossy(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .to_string();
+        for version in SUPPORTED_VERSIONS {
+            assert!(
+                body.contains(version),
+                "response body {body:?} must list supported version {version:?}"
+            );
+        }
     }
 }
