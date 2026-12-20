@@ -20,8 +20,8 @@ All error responses follow this format:
 
 | Code | HTTP Status | Description | Retryable |
 |------|-------------|-------------|-----------|
-| ERR_DATABASE_001 | 500 | Database connection error (`AppError::Database`) | Yes |
-| ERR_DATABASE_002 | 500 | Database query execution error (`AppError::DatabaseError`) | Yes |
+| ERR_DATABASE_001 | 500 | Database error (`AppError::Database`); `sqlx::Error::RowNotFound` is mapped to `ERR_NOT_FOUND_001` instead | Yes |
+| ERR_DATABASE_002 | 500 | Database error reported as a string (`AppError::DatabaseError`) | Yes |
 
 Notes:
 - `AppError::PoolAcquisitionTimeout` also returns `ERR_DATABASE_001`, but with HTTP status `503` (service unavailable / pool exhausted).
@@ -162,6 +162,17 @@ Every variant of `AppError` in `src/error.rs` and the code and status it produce
 | `CircuitBreakerOpen(String)` | ERR_CIRCUIT_BREAKER_001 | 503 | The circuit breaker is open. |
 | `Anyhow(anyhow::Error)` | ERR_INTERNAL_001 | 500 | An uncategorised internal error. |
 
+## Module Error Types
+
+The per-module error types below are not part of `AppError` and do not produce the `ERR_*` codes above. They are listed here so the catalog stays in sync with the error types defined in the codebase.
+
+| Module | Error Type | Notes |
+|--------|------------|-------|
+| `src/auth/error.rs` | `AuthError` | Authentication and authorization failures raised inside the auth module. |
+| `src/graphql/error.rs` | `GraphQLError` | GraphQL request and resolver failures. |
+| `src/security/error.rs` | `SecurityError` | Security policy and validation failures. |
+| `src/telemetry/error_handling.rs` | Telemetry error handling | Error classification and reporting helpers for telemetry. |
+
 ## GraphQL Errors
 
 GraphQL resolvers return errors with stable `extensions.code` values (see `src/graphql/error.rs`). The GraphQL layer uses the same `ERR_*` catalog codes:
@@ -221,6 +232,7 @@ This error catalog is version 1.1.0. API consumers can retrieve the latest versi
 
 - 1.1.0 - Reconciled catalog with `src/error.rs`, `src/auth/error.rs`, `src/graphql/error.rs`, and `src/security/error.rs` (added circuit breaker/security sections, pool timeout and circuit breaker variants, auth-module code notes, GraphQL mapping).
 - 1.0.0 - Initial error catalog with 19 error codes
+- 1.0.1 - Synced catalog with the current `AppError` variants and added the module error types section
 
 ## Stellar / Horizon Client Errors
 

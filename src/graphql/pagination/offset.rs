@@ -1,6 +1,6 @@
 //! Offset-based pagination implementation
 
-use crate::graphql::pagination::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE};
+use crate::handlers::pagination::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE};
 
 /// Returns the canonical cursor sort-key mismatch error used across pagination modules.
 pub fn sort_key_mismatch_error(expected: &str, actual: &str) -> String {
@@ -173,5 +173,27 @@ mod tests {
         assert!(description.contains("21"));
         assert!(description.contains("40"));
         assert!(description.contains("100"));
+    }
+
+    #[test]
+    fn test_default_limit_matches_rest_handler() {
+        let graphql = OffsetPagination::new(None, None);
+        let rest = crate::handlers::pagination::PaginationParams::default();
+        assert_eq!(graphql.limit, rest.limit);
+        assert_eq!(graphql.limit, DEFAULT_PAGE_SIZE);
+    }
+
+    #[test]
+    fn test_max_limit_matches_rest_handler() {
+        let graphql = OffsetPagination::new(None, Some(i64::MAX));
+        let rest = crate::handlers::pagination::PaginationParams::new(None, Some(u32::MAX));
+        assert_eq!(graphql.limit, MAX_PAGE_SIZE);
+        assert_eq!(rest.limit as i64, MAX_PAGE_SIZE);
+    }
+
+    #[test]
+    fn test_explicit_limit_is_honoured() {
+        let pagination = OffsetPagination::new(None, Some(25));
+        assert_eq!(pagination.limit, 25);
     }
 }

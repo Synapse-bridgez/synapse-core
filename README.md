@@ -11,7 +11,9 @@ This repository is part of the larger Synapse Bridge ecosystem. It is designed t
 ```
 synapse-core/
 ├── Cargo.toml # Rust dependencies and workspace config
-├── .env.example # Example environment variables
+├── .env.development # Development environment variables (loaded by the app)
+├── .env.production # Production environment variables
+├── .env.example.failover # Example failover configuration
 ├── migrations/ # SQL migrations (sqlx)
 │ ├── 20250216000000_init.sql
 │ ├── 20250217000000_partition_transactions.sql
@@ -42,60 +44,46 @@ synapse-core/
 
 ### Setup
 
+For the full, up-to-date walkthrough (environment files, database, migrations, and running the service), see [docs/setup.md](docs/setup.md).
+
+In short:
+
 1. **Clone the repository**
    ```bash
    git clone https://github.com/synapse-bridgez/synapse-core.git
    cd synapse-core
    ```
-2. Set up environment variables
+2. **Configure the environment**
 
-```bash
-cp .env.example .env
-```
+   The application loads `.env.development` (or `.env.production` for production builds) — see `src/config.rs` and `src/startup.rs` for how the file is selected and parsed. Use `.env.example.failover` as a reference for failover-related settings.
 
-The required variables are:
+   The core variables are:
 
-```
-DATABASE_URL – PostgresSQL connection string (e.g., postgres://synapse:synapse@localhost:5432/synapse)
-SERVER_PORT – Port for the web server (default 3000)
-STELLAR_HORIZON_URL – Stellar Horizon endpoint (e.g., https://horizon-testnet.stellar.org)
-REDIS_URL – Redis connection string (e.g., redis://localhost:6379)
-```
+   ```
+   DATABASE_URL – PostgresSQL connection string (e.g., postgres://synapse:synapse@localhost:5432/synapse)
+   SERVER_PORT – Port for the web server (default 3000)
+   STELLAR_HORIZON_URL – Stellar Horizon endpoint (e.g., https://horizon-testnet.stellar.org)
+   REDIS_URL – Redis connection string (e.g., redis://localhost:6379)
+   ```
+
+3. **Start PostgreSQL and Redis** (Docker Compose is recommended):
+
+   ```bash
+   docker-compose up -d
+   ```
+
+4. **Build and run the service** (migrations run automatically on startup):
+
+   ```bash
+   cargo run
+   ```
+
+   You should see logs indicating the server started and migrations completed.
 
 **Phase 2 Swap Engine Documentation:**
 - [Swap Operator Runbook](docs/swap-operator-runbook.md) — dashboards, alerts, kill switch, stuck orders, escalation
 - [Swap Developer Integration Guide](docs/swap-developer-integration-guide.md) — lifecycle, auth, worked example (quote → order), error reference
 - [Swap DR Runbook](docs/swap-dr-runbook.md) — backup, restore, and disaster-recovery procedures
-
-3. Start PostgresSQL Using Docker (recommended for development):
-
-```bash
-Docker run --name synapse-postgres -e POSTGRES_USER=synapse -e POSTGRES_PASSWORD=synapse -e POSTGRES_DB=synapse -p 5432:5432 -d postgres:14-alpine
-```
-
-Or install PostgreSQL natively and create a database named synapse.
-
-Alternatively, use docker-compose to start all services (PostgreSQL + Redis):
-
-```bash
-docker-compose up -d
-```
-
-4. Run database migrations
-   The app will automatically run migrations on startup, but you can also run them manually with sqlx:
-
-```bash
-cargo install sqlx-cli
-DATABASE_URL=postgres://synapse:synapse@localhost:5432/synapse sqlx migrate run
-```
-
-5. Build and run the service
-
-```bash
-cargo run
-```
-
-You should see logs indicating the server started and migrations completed.
 
 ### Testing
 
