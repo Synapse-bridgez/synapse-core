@@ -8,10 +8,10 @@ use serde_json::json;
 
 // Example: Conditional logic based on feature flag
 pub async fn example_handler(State(state): State<AppState>) -> Result<impl IntoResponse, AppError> {
-    // Check if experimental processor is enabled
+    // Check if experimental processor is enabled (cached lookup)
     if state
         .feature_flags
-        .is_enabled("experimental_processor")
+        .is_enabled_ignoring_rollout("experimental_processor")
         .await
     {
         // Use experimental logic
@@ -32,8 +32,12 @@ pub async fn example_handler(State(state): State<AppState>) -> Result<impl IntoR
 
 // Example: Feature-gated endpoint
 pub async fn new_asset_handler(State(state): State<AppState>) -> Result<impl IntoResponse, AppError> {
-    // Check if new asset support is enabled
-    if !state.feature_flags.is_enabled("new_asset_support").await {
+    // Check if new asset support is enabled (cached lookup)
+    if !state
+        .feature_flags
+        .is_enabled_ignoring_rollout("new_asset_support")
+        .await
+    {
         return Err(AppError::Internal("New asset support is not enabled".to_string()));
     }
 
@@ -48,9 +52,12 @@ pub async fn new_asset_handler(State(state): State<AppState>) -> Result<impl Int
 pub async fn advanced_handler(State(state): State<AppState>) -> Result<impl IntoResponse, AppError> {
     let experimental = state
         .feature_flags
-        .is_enabled("experimental_processor")
+        .is_enabled_ignoring_rollout("experimental_processor")
         .await;
-    let new_assets = state.feature_flags.is_enabled("new_asset_support").await;
+    let new_assets = state
+        .feature_flags
+        .is_enabled_ignoring_rollout("new_asset_support")
+        .await;
 
     match (experimental, new_assets) {
         (true, true) => {

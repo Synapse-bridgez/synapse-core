@@ -29,6 +29,9 @@ pub enum InputValidationError {
 
     #[error("Additional properties are not allowed (\"{field}\" was unexpected)")]
     UnknownField { field: String },
+
+    #[error("Field '{field}' is required and cannot be null")]
+    RequiredFieldNull { field: &'static str },
 }
 
 impl InputValidationError {
@@ -58,6 +61,19 @@ where
     }
 
     Ok(())
+}
+
+/// Rejects any field present in `input` that is not in `allowed`.
+///
+/// Convenience wrapper around [`validate_known_fields`] for resolvers that
+/// receive an already-deserialised input object (e.g. a `HashMap` or
+/// `serde_json::Map`). The offending field name is surfaced in the returned
+/// [`InputValidationError::UnknownField`].
+pub fn validate_input_fields<'a, I>(input: &'a I, allowed: &[&str]) -> Result<(), InputValidationError>
+where
+    &'a I: IntoIterator<Item = &'a str>,
+{
+    validate_known_fields(input, allowed)
 }
 
 /// Validates a `status` filter field.
@@ -228,6 +244,21 @@ mod tests {
             InputValidationError::UnknownField { field } if field == "unknown_field"
         ));
         assert!(err.to_string().contains("unknown_field"));
+    }
+
+    #[test]
+    fn test_validate_input_fields_rejects_extra_field() {
+        let input = std::collections::HashMap::from([
+            ("status", "pending"),
+            ("extra_field", "oops"),
+        ]);
+        let err = validate_input_fields(&input, &["status"])
+            .expect_err("extra field must be rejected");
+        assert!(matches!(
+            &err,
+            InputValidationError::UnknownField { field } if field == "extra_field"
+        ));
+        assert!(err.to_string().contains("extra_field"));
     }
 
     #[test]

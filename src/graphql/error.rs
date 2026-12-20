@@ -25,11 +25,18 @@
 //! | `RATE_LIMITED` | Caller has exceeded the request rate limit |
 //! | `COMPLEXITY_ERROR` | Query exceeds depth / complexity / alias limits |
 //! | `DATABASE_ERROR` | Underlying database operation failed (details redacted) |
+//! | `DATABASE_UNIQUE_VIOLATION` | Database unique constraint violation (details redacted) |
+//! | `DATABASE_FOREIGN_KEY_VIOLATION` | Database foreign key constraint violation (details redacted) |
+//! | `DATABASE_CONNECTION_ERROR` | Database connection failure (details redacted) |
 //! | `INTERNAL_ERROR` | Unexpected server error (details redacted) |
 //!
 //! `impl From<AppError> for GraphQlError` maps every top-level `AppError`
 //! variant onto one of these codes (see `docs/error-catalog.md` for the
 //! variant list), so a validation error and a database error never share a code.
+//!
+//! Known database error classes (unique violation, foreign key violation,
+//! connection failure) are mapped to distinct codes so clients can branch on
+//! them without ever seeing raw SQL, table names, or driver messages.
 
 use async_graphql::Error as GqlError;
 use async_graphql::ErrorExtensions;
@@ -48,6 +55,12 @@ pub const CODE_AUTHORIZATION: &str = "ERR_AUTH_002";
 pub const CODE_RATE_LIMITED: &str = "ERR_RATE_LIMIT_001";
 pub const CODE_COMPLEXITY: &str = "ERR_BAD_REQUEST_001";
 pub const CODE_DATABASE: &str = "ERR_DATABASE_002";
+/// Database unique constraint violation (details redacted).
+pub const CODE_DATABASE_UNIQUE_VIOLATION: &str = "ERR_DATABASE_003";
+/// Database foreign key constraint violation (details redacted).
+pub const CODE_DATABASE_FOREIGN_KEY_VIOLATION: &str = "ERR_DATABASE_004";
+/// Database connection failure (details redacted).
+pub const CODE_DATABASE_CONNECTION_ERROR: &str = "ERR_DATABASE_005";
 pub const CODE_INTERNAL: &str = "ERR_INTERNAL_001";
 pub const CODE_CONFLICT: &str = "ERR_TRANSACTION_004";
 
@@ -65,6 +78,12 @@ pub const MSG_RATE_LIMITED: &str = "Rate limit exceeded";
 pub const MSG_COMPLEXITY: &str = "Bad request - invalid parameters";
 /// Catalog message for [`CODE_DATABASE`].
 pub const MSG_DATABASE: &str = "Database query execution error";
+/// Catalog message for [`CODE_DATABASE_UNIQUE_VIOLATION`].
+pub const MSG_DATABASE_UNIQUE_VIOLATION: &str = "Resource already exists";
+/// Catalog message for [`CODE_DATABASE_FOREIGN_KEY_VIOLATION`].
+pub const MSG_DATABASE_FOREIGN_KEY_VIOLATION: &str = "Referenced resource does not exist";
+/// Catalog message for [`CODE_DATABASE_CONNECTION_ERROR`].
+pub const MSG_DATABASE_CONNECTION_ERROR: &str = "Database temporarily unavailable";
 /// Catalog message for [`CODE_INTERNAL`].
 pub const MSG_INTERNAL: &str = "Internal server error";
 /// Catalog message for [`CODE_CONFLICT`].
@@ -107,6 +126,24 @@ pub enum GraphQlError {
     /// Log the raw error before constructing this variant.
     Database(String),
 
+    /// A database unique constraint was violated.
+    ///
+    /// The `detail` string must be a generic, non-sensitive description.
+    /// Log the raw error before constructing this variant.
+    DatabaseUniqueViolation(String),
+
+    /// A database foreign key constraint was violated.
+    ///
+    /// The `detail` string must be a generic, non-sensitive description.
+    /// Log the raw error before constructing this variant.
+    DatabaseForeignKeyViolation(String),
+
+    /// The database connection failed or is unavailable.
+    ///
+    /// The `detail` string must be a generic, non-sensitive description.
+    /// Log the raw error before constructing this variant.
+    DatabaseConnectionError(String),
+
     /// An unexpected internal error occurred.
     ///
     /// The `detail` string must be a generic, non-sensitive description.
@@ -131,6 +168,9 @@ impl GraphQlError {
             GraphQlError::RateLimited { .. } => CODE_RATE_LIMITED,
             GraphQlError::Complexity(_) => CODE_COMPLEXITY,
             GraphQlError::Database(_) => CODE_DATABASE,
+            GraphQlError::DatabaseUniqueViolation(_) => CODE_DATABASE_UNIQUE_VIOLATION,
+            GraphQlError::DatabaseForeignKeyViolation(_) => CODE_DATABASE_FOREIGN_KEY_VIOLATION,
+            GraphQlError::DatabaseConnectionError(_) => CODE_DATABASE_CONNECTION_ERROR,
             GraphQlError::Internal(_) => CODE_INTERNAL,
             GraphQlError::Conflict(_) => CODE_CONFLICT,
         }
@@ -173,8 +213,92 @@ impl GraphQlError {
             GraphQlError::RateLimited { .. } => MSG_RATE_LIMITED.to_string(),
             GraphQlError::Complexity(msg) => format!("{}: {}", MSG_COMPLEXITY, msg),
             GraphQlError::Database(_) => MSG_DATABASE.to_string(),
+            GraphQlError::DatabaseUniqueViolation(_) => MSG_DATABASE_UNIQUE_VIOLATION.to_string(),
+            GraphQlError::DatabaseForeignKeyViolation(_) => {
+                MSG_DATABASE_FOREIGN_KEY_VIOLATION.to_string()
+            }
+            GraphQlError::DatabaseConnectionError(_) => {
+                MSG_DATABASE_CONNECTION_ERROR.to_string()
+            }
             GraphQlError::Internal(_) => MSG_INTERNAL.to_string(),
             GraphQlError::Conflict(_) => MSG_CONFLICT.to_string(),
+        }
+    }
+}
+
+/// Classifies a raw database error message into one of the known database
+/// error classes.
+///
+/// This inspects the driver message (PostgreSQL SQLSTATE codes, sqlx error
+/// text, and common connection-failure phrasing). The classification is only
+/// used to pick a stable GraphQL error code; the raw message is never
+/// forwarded to clients.
+pub fn classify_database_error(raw: &str) -> GraphQlError {
+    let lower = raw.to_ascii_lowercase();
+
+    // PostgreSQL SQLSTATE codes.
+    if lower.contains("23505")
+        || lower.contains("unique violation")
+        || lower.contains("duplicate key")
+        || lower.contains("unique constraint")
+    {
+        return GraphQlError::DatabaseUniqueViolation(
+            "Database unique constraint violated".to_string(),
+        );
+    }
+
+    if lower.contains("23503")
+        || lower.contains("foreign key violation")
+        || lower.contains("foreign key constraint")
+    {
+        return GraphQlError::DatabaseForeignKeyViolation(
+            "Database foreign key constraint violated".to_string(),
+        );
+    }
+
+    if lower.contains("08000")
+        || lower.contains("08003")
+        || lower.contains("08006")
+        || lower.contains("08001")
+        || lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("connection closed")
+        || lower.contains("connection timed out")
+        || lower.contains("pool timed out")
+        || lower.contains("pool closed")
+        || lower.contains("too many connections")
+        || lower.contains("failed to connect")
+        || lower.contains("error communicating with the server")
+    {
+        return GraphQlError::DatabaseConnectionError(
+            "Database connection failure".to_string(),
+        );
+    }
+
+    GraphQlError::Database("Database operation failed".to_string())
+}
+
+/// Logs a raw database error server-side, attaching the current request id
+/// when one is available in the tracing span.
+fn log_database_error(raw_cause: &dyn std::fmt::Display, class: &str) {
+    let request_id = tracing::Span::current()
+        .field("request_id")
+        .map(|f| f.to_string());
+    match request_id {
+        Some(request_id) => {
+            tracing::error!(
+                cause = %raw_cause,
+                db_error_class = class,
+                request_id = %request_id,
+                "GraphQL resolver: database error"
+            );
+        }
+        None => {
+            tracing::error!(
+                cause = %raw_cause,
+                db_error_class = class,
+                "GraphQL resolver: database error"
+            );
         }
     }
 }
@@ -224,8 +348,10 @@ impl From<crate::error::AppError> for GraphQlError {
                 retry_after_secs: DEFAULT_RETRY_AFTER_SECS,
             },
             AppError::Database(_) | AppError::DatabaseError(_) => {
-                tracing::error!(cause = %e, "GraphQL resolver: database error");
-                GraphQlError::Database("Database operation failed".to_string())
+                let raw = e.to_string();
+                let classified = classify_database_error(&raw);
+                log_database_error(&raw, classified.code());
+                classified
             }
             AppError::Redis(_) | AppError::Anyhow(_) | AppError::Internal(_) => {
                 tracing::error!(cause = %e, "GraphQL resolver: internal error");
@@ -262,10 +388,15 @@ pub fn conflict_error(detail: &str) -> GqlError {
 
 /// Builds a database error, logging the raw cause server-side.
 ///
-/// `raw_cause` is logged at `error` level and is never forwarded to the client.
+/// The raw cause is classified into a known database error class (unique
+/// violation, foreign key violation, connection failure) so the client gets a
+/// distinct `extensions.code` while the message stays generic. The raw cause
+/// is logged at `error` level and is never forwarded to the client.
 pub fn database_error(raw_cause: &dyn std::fmt::Display) -> GqlError {
-    tracing::error!(cause = %raw_cause, "GraphQL resolver: database error");
-    GraphQlError::Database("Database operation failed".to_string()).into()
+    let raw = raw_cause.to_string();
+    let classified = classify_database_error(&raw);
+    log_database_error(&raw, classified.code());
+    classified.into()
 }
 
 /// Builds an internal error, logging the raw cause server-side.
@@ -354,6 +485,45 @@ mod tests {
     }
 
     #[test]
+    fn database_unique_violation_maps_to_distinct_code() {
+        let err = database_error(&"ERROR: duplicate key value violates unique constraint \"users_email_key\" (SQLSTATE 23505)");
+        assert_eq!(
+            ext_code(&err).as_deref(),
+            Some(CODE_DATABASE_UNIQUE_VIOLATION)
+        );
+        // Raw SQL / table names must not leak to the client.
+        assert!(!err.message.contains("users_email_key"));
+        assert!(!err.message.contains("23505"));
+    }
+
+    #[test]
+    fn database_foreign_key_violation_maps_to_distinct_code() {
+        let err = database_error(&"insert or update on table \"transactions\" violates foreign key constraint \"fk_account\" (SQLSTATE 23503)");
+        assert_eq!(
+            ext_code(&err).as_deref(),
+            Some(CODE_DATABASE_FOREIGN_KEY_VIOLATION)
+        );
+        assert!(!err.message.contains("transactions"));
+        assert!(!err.message.contains("fk_account"));
+    }
+
+    #[test]
+    fn database_connection_failure_maps_to_distinct_code() {
+        let err = database_error(&"error communicating with the server: Connection refused (os error 111)");
+        assert_eq!(
+            ext_code(&err).as_deref(),
+            Some(CODE_DATABASE_CONNECTION_ERROR)
+        );
+        assert!(!err.message.contains("os error"));
+    }
+
+    #[test]
+    fn unknown_database_error_falls_back_to_generic_code() {
+        let err = database_error(&"some unexpected driver failure");
+        assert_eq!(ext_code(&err).as_deref(), Some(CODE_DATABASE));
+    }
+
+    #[test]
     fn internal_error_redacts_raw_cause() {
         let err = internal_error(&"stack trace: src/lib.rs:42");
         assert_eq!(ext_code(&err).as_deref(), Some(CODE_INTERNAL));
@@ -411,6 +581,9 @@ mod tests {
             },
             GraphQlError::Complexity("c".into()),
             GraphQlError::Database("d".into()),
+            GraphQlError::DatabaseUniqueViolation("u".into()),
+            GraphQlError::DatabaseForeignKeyViolation("f".into()),
+            GraphQlError::DatabaseConnectionError("c".into()),
             GraphQlError::Internal("i".into()),
         ];
         for e in errors {

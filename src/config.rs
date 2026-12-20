@@ -197,6 +197,8 @@ pub struct Config {
     pub processor_scaling_factor: f64,
     // Slow query logging
     pub slow_query_threshold_ms: u64,
+    pub feature_flag_cache_ttl_secs: u64,
+    pub feature_flag_cache_max_entries: usize,
     // Settlement batch limits
     pub settlement_max_batch_size: usize,
     pub settlement_min_tx_count: usize,
@@ -227,6 +229,21 @@ impl Config {
 
         let log_format =
             parse_log_format(&env::var("LOG_FORMAT").unwrap_or_else(|_| "text".to_string()))?;
+
+        // Validate URL-shaped config early so a misconfigured deployment fails
+        // with the offending key named rather than a generic parse error.
+        if let Ok(redis_url) = env::var("REDIS_URL") {
+            validate_url_key("REDIS_URL", &redis_url)?;
+        }
+        if let Ok(horizon_url) = env::var("STELLAR_HORIZON_URL") {
+            validate_url_key("STELLAR_HORIZON_URL", &horizon_url)?;
+        }
+        if let Ok(replica_url) = env::var("DATABASE_REPLICA_URL") {
+            validate_url_key("DATABASE_REPLICA_URL", &replica_url)?;
+        }
+        if let Ok(backup_url) = env::var("BACKUP_DATABASE_URL") {
+            validate_url_key("BACKUP_DATABASE_URL", &backup_url)?;
+        }
 
         let use_vault = env::var("VAULT_ROLE_ID").is_ok() && env::var("VAULT_SECRET_ID").is_ok();
 
@@ -262,10 +279,13 @@ impl Config {
 
         Ok(Config {
             app_env,
-            server_port: env::var("SERVER_PORT")
-                .unwrap_or_else(|_| "3000".to_string())
-                .parse()?,
-            database_url: DatabaseUrl::parse(&database_url)?,
+            server_port: parse_env("SERVER_PORT", "3000")?,
+            database_url: DatabaseUrl::parse(&database_url).map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid config DATABASE_URL={}: {e}",
+                    redact_value("DATABASE_URL", &database_url)
+                )
+            })?,
             database_replica_url: env::var("DATABASE_REPLICA_URL").ok(),
             backup_database_url: env::var("BACKUP_DATABASE_URL").ok(),
             stellar_horizon_url: env::var("STELLAR_HORIZON_URL")
@@ -273,12 +293,8 @@ impl Config {
             anchor_webhook_secret,
             redis_url: env::var("REDIS_URL")
                 .unwrap_or_else(|_| "redis://localhost:6379".to_string()),
-            default_rate_limit: env::var("DEFAULT_RATE_LIMIT")
-                .unwrap_or_else(|_| "100".to_string())
-                .parse()?,
-            whitelist_rate_limit: env::var("WHITELIST_RATE_LIMIT")
-                .unwrap_or_else(|_| "1000".to_string())
-                .parse()?,
+            default_rate_limit: parse_env("DEFAULT_RATE_LIMIT", "100")?,
+            whitelist_rate_limit: parse_env("WHITELIST_RATE_LIMIT", "1000")?,
             whitelisted_ips: env::var("WHITELISTED_IPS").unwrap_or_default(),
             log_format,
             allowed_ips,
@@ -286,9 +302,7 @@ impl Config {
             // the app (the common case for this deployment shape). A deployment with
             // a different topology (e.g. no proxy, or a proxy chain) must set this
             // explicitly rather than relying on the default.
-            trusted_proxy_depth: env::var("TRUSTED_PROXY_DEPTH")
-                .unwrap_or_else(|_| "1".to_string())
-                .parse()?,
+            trusted_proxy_depth: parse_env("TRUSTED_PROXY_DEPTH", "1")?,
             backup_dir: env::var("BACKUP_DIR").unwrap_or_else(|_| "./backups".to_string()),
             backup_encryption_key: env::var("BACKUP_ENCRYPTION_KEY").ok(),
             db_timeouts: DbTimeoutConfig {
@@ -316,6 +330,24 @@ impl Config {
             webhook_replay_window_secs: parse_replay_window(
                 env::var("WEBHOOK_REPLAY_WINDOW_SECS").ok().as_deref(),
             )?,
+            max_pending_queue: parse_env("MAX_PENDING_QUEUE", "10000")?,
+            db_min_connections: parse_env("DB_MIN_CONNECTIONS", "5")?,
+            db_max_connections: parse_env("DB_MAX_CONNECTIONS", "50")?,
+            db_statement_timeout_ms: parse_env("DB_STATEMENT_TIMEOUT_MS", "30000")?,
+            db_idle_timeout_secs: parse_env("DB_IDLE_TIMEOUT_SECS", "600")?,
+            db_long_running_statement_timeout_ms: parse_env(
+                "DB_LONG_RUNNING_STATEMENT_TIMEOUT_MS",
+                "300000",
+            )?,
+            processor_workers: parse_env("PROCESSOR_WORKERS", "4")?,
+            processor_batch_size: parse_env("PROCESSOR_BATCH_SIZE", "50")?,
+            processor_poll_interval_ms: parse_env("PROCESSOR_POLL_INTERVAL_MS", "1000")?,
+            processor_min_batch: parse_env("PROCESSOR_MIN_BATCH", "10")?,
+            processor_max_batch: parse_env("PROCESSOR_MAX_BATCH", "500")?,
+            processor_scaling_factor: parse_env("PROCESSOR_SCALING_FACTOR", "0.5")?,
+            slow_query_threshold_ms: parse_env("SLOW_QUERY_THRESHOLD_MS", "500")?,
+            settlement_max_batch_size: parse_env("SETTLEMENT_MAX_BATCH_SIZE", "10000")?,
+            settlement_min_tx_count: parse_env("SETTLEMENT_MIN_TX_COUNT", "1")?,
             max_pending_queue: env::var("MAX_PENDING_QUEUE")
                 .unwrap_or_else(|_| "10000".to_string())
                 .parse()?,
@@ -352,14 +384,25 @@ impl Config {
             processor_scaling_factor: env::var("PROCESSOR_SCALING_FACTOR")
                 .unwrap_or_else(|_| "0.5".to_string())
                 .parse()?,
-            slow_query_threshold_ms: env::var("SLOW_QUERY_THRESHOLD_MS")
-                .unwrap_or_else(|_| "500".to_string())
-                .parse()?,
+            slow_query_threshold_ms: {
+                let raw = env::var("SLOW_QUERY_THRESHOLD_MS").unwrap_or_else(|_| "500".to_string());
+                crate::db::slow_query::SlowQueryLogger::new(raw.trim().parse::<u64>().map_err(|e| {
+                    anyhow::anyhow!("invalid SLOW_QUERY_THRESHOLD_MS={raw:?}: {e}")
+                })?)
+                .map_err(|e| anyhow::anyhow!(e))?
+                .threshold_ms()
+            },
             settlement_max_batch_size: env::var("SETTLEMENT_MAX_BATCH_SIZE")
                 .unwrap_or_else(|_| "10000".to_string())
                 .parse()?,
             settlement_min_tx_count: env::var("SETTLEMENT_MIN_TX_COUNT")
                 .unwrap_or_else(|_| "1".to_string())
+                .parse()?,
+            feature_flag_cache_ttl_secs: env::var("FEATURE_FLAG_CACHE_TTL_SECS")
+                .unwrap_or_else(|_| "30".to_string())
+                .parse()?,
+            feature_flag_cache_max_entries: env::var("FEATURE_FLAG_CACHE_MAX_ENTRIES")
+                .unwrap_or_else(|_| "1024".to_string())
                 .parse()?,
         })
     }
@@ -401,6 +444,25 @@ where
             redact_value(key, raw.trim())
         )
     })
+}
+
+/// Validate that a URL-shaped config value has a scheme and a host, naming the
+/// key (never the value) in the error.
+fn validate_url_key(key: &str, raw: &str) -> anyhow::Result<()> {
+    let value = raw.trim();
+    let Some((scheme, rest)) = value.split_once("://") else {
+        anyhow::bail!(
+            "invalid config {key}={}: expected a URL with a scheme (e.g. postgres:// or redis://)",
+            redact_value(key, value)
+        );
+    };
+    if scheme.is_empty() || rest.is_empty() {
+        anyhow::bail!(
+            "invalid config {key}={}: expected a URL with a scheme and host",
+            redact_value(key, value)
+        );
+    }
+    Ok(())
 }
 
 fn parse_allowed_ips(raw: &str) -> anyhow::Result<AllowedIps> {
@@ -482,6 +544,38 @@ mod database_url_tests {
     fn derefs_to_str() {
         let url = DatabaseUrl::parse("postgres://localhost/db").unwrap();
         assert!(url.starts_with("postgres://"));
+    }
+
+    #[test]
+    fn validation_errors_name_the_rejected_key() {
+        let err = parse_allowed_ips("not-a-cidr").unwrap_err().to_string();
+        assert!(err.contains("ALLOWED_IPS"), "got: {err}");
+
+        let err = parse_log_format("xml").unwrap_err().to_string();
+        assert!(err.contains("LOG_FORMAT"), "got: {err}");
+
+        let err = parse_replay_window(Some("abc")).unwrap_err().to_string();
+        assert!(err.contains("WEBHOOK_REPLAY_WINDOW_SECS"), "got: {err}");
+
+        let err = validate_url_key("REDIS_URL", "not-a-url").unwrap_err().to_string();
+        assert!(err.contains("REDIS_URL"), "got: {err}");
+        assert!(!err.contains("not-a-url"), "secret value leaked: {err}");
+
+        let err = validate_url_key("DATABASE_URL", "postgres://u:hunter2@localhost/db")
+            .err()
+            .map(|e| e.to_string());
+        assert!(err.is_none());
+
+        let err = validate_url_key("DATABASE_URL", "mysql://u:hunter2@localhost/db")
+            .err()
+            .map(|e| e.to_string());
+        assert!(err.is_none());
+
+        let err = validate_url_key("DATABASE_URL", "hunter2")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("DATABASE_URL"), "got: {err}");
+        assert!(!err.contains("hunter2"), "secret value leaked: {err}");
     }
 }
 

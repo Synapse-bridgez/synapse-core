@@ -26,8 +26,41 @@ pub enum HorizonError {
     AccountNotFound(String),
     #[error("Invalid response from Horizon: {0}")]
     InvalidResponse(String),
+    /// A non-success HTTP response from Horizon, carrying the status code and
+    /// a truncated copy of the response body so operators can distinguish a
+    /// 429 rate limit from a 503 outage.
+    #[error("Horizon API error: status {status}: {body}")]
+    HttpStatus { status: u16, body: String },
     #[error("Circuit breaker open: {0}")]
     CircuitBreakerOpen(String),
+}
+
+/// Maximum number of bytes of a Horizon error response body retained in
+/// `HorizonError::HttpStatus`.
+const MAX_ERROR_BODY_BYTES: usize = 512;
+
+/// Truncates a response body to at most `MAX_ERROR_BODY_BYTES` bytes on a
+/// UTF-8 character boundary, appending an ellipsis when truncated.
+fn truncate_error_body(body: &str) -> String {
+    if body.len() <= MAX_ERROR_BODY_BYTES {
+        return body.to_string();
+    }
+    let mut end = MAX_ERROR_BODY_BYTES;
+    while end > 0 && !body.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &body[..end])
+}
+
+/// Builds a `HorizonError::HttpStatus` from a non-success response, reading
+/// and truncating the body.
+async fn http_status_error(response: reqwest::Response) -> HorizonError {
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    HorizonError::HttpStatus {
+        status,
+        body: truncate_error_body(&body),
+    }
 }
 
 impl Clone for HorizonError {
@@ -36,6 +69,10 @@ impl Clone for HorizonError {
             Self::RequestError(e) => Self::InvalidResponse(e.to_string()),
             Self::AccountNotFound(s) => Self::AccountNotFound(s.clone()),
             Self::InvalidResponse(s) => Self::InvalidResponse(s.clone()),
+            Self::HttpStatus { status, body } => Self::HttpStatus {
+                status: *status,
+                body: body.clone(),
+            },
             Self::CircuitBreakerOpen(s) => Self::CircuitBreakerOpen(s.clone()),
         }
     }
@@ -210,10 +247,7 @@ impl HorizonClient {
                     if response.status() == 404 {
                         return Err(HorizonError::AccountNotFound(addr));
                     }
-                    return Err(HorizonError::InvalidResponse(format!(
-                        "Horizon API error: {}",
-                        response.status()
-                    )));
+                    return Err(http_status_error(response).await);
                 }
 
                 let account = response.json::<AccountResponse>().await?;
@@ -268,10 +302,7 @@ impl HorizonClient {
                     if response.status() == 404 {
                         return Err(HorizonError::AccountNotFound(addr));
                     }
-                    return Err(HorizonError::InvalidResponse(format!(
-                        "Horizon API error: {}",
-                        response.status()
-                    )));
+                    return Err(http_status_error(response).await);
                 }
 
                 let parsed = response.json::<PaymentsResponse>().await?;
@@ -391,10 +422,7 @@ impl HorizonClient {
             .await?;
 
         if !response.status().is_success() {
-            return Err(HorizonError::InvalidResponse(format!(
-                "Stream connection failed: {}",
-                response.status()
-            )));
+            return Err(http_status_error(response).await);
         }
 
         let mut stream = response.bytes_stream();
@@ -631,6 +659,43 @@ mod tests {
         assert_eq!(payment.id, "1");
 
         handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_get_account_error_includes_status_and_truncated_body() {
+        let mut server = mockito::Server::new_async().await;
+
+        let long_body = format!("rate limited: {}", "x".repeat(2000));
+        let mock = server
+            .mock("GET", mockito::Matcher::Regex(r"^/accounts/.*".into()))
+            .with_status(429)
+            .with_body(long_body)
+            .create_async()
+            .await;
+
+        let client = HorizonClient::new(server.url());
+        let result = client
+            .get_account("GBBD47UZQ5CSKQPV456PYYH4FSYJHBWGQJUVNMCNWZ2NBEHKQPW3KXKJ")
+            .await;
+
+        match result {
+            Err(HorizonError::HttpStatus { status, body }) => {
+                assert_eq!(status, 429);
+                assert!(body.starts_with("rate limited: "));
+                assert!(body.len() <= MAX_ERROR_BODY_BYTES + 3);
+                assert!(body.ends_with("..."));
+            }
+            other => panic!("expected HttpStatus error, got: {:?}", other),
+        }
+
+        let rendered = client
+            .get_account("GBBD47UZQ5CSKQPV456PYYH4FSYJHBWGQJUVNMCNWZ2NBEHKQPW3KXKJ")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(rendered.contains("429"), "error should contain status: {rendered}");
+
+        mock.assert_async().await;
     }
 
     #[tokio::test]

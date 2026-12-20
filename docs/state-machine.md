@@ -136,9 +136,10 @@ Same-state transitions (`X → X`) are always valid (idempotent) and are not lis
 
 Settlement transitions are defined by `SETTLEMENT_TRANSITIONS` in `src/validation/state_transitions.rs` and validated with `is_valid_transition()` (see `STATE_MACHINE_DIAGRAMS.md` for the diagram).
 
+Terminal states: `completed`, `failed`, and `voided` have no outgoing transitions.
+
 | From            | To              | Trigger                     |
 |-----------------|-----------------|-----------------------------|
-| completed       | pending_review  | Settlement flagged for review |
 | pending_review  | disputed        | Review opened a dispute     |
 | pending_review  | voided          | Review voided the settlement |
 | pending_review  | completed       | Review cancelled            |
@@ -146,7 +147,7 @@ Settlement transitions are defined by `SETTLEMENT_TRANSITIONS` in `src/validatio
 | disputed        | voided          | Dispute resolved by voiding |
 | adjusted        | completed       | Adjustment applied          |
 
-Same-state settlement transitions (`X → X`) are always valid (idempotent).
+Same-state settlement transitions (`X → X`) are always valid (idempotent). Transitions out of terminal states are rejected with `InvalidStatusTransition`.
 
 ---
 

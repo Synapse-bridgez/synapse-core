@@ -24,6 +24,25 @@ use crate::error::RequestId;
 
 const _MAX_BODY_LOG_SIZE: usize = 1024; // 1 KB limit for body logging
 
+/// Maximum length of the raw tenant header value recorded in logs.
+const MAX_TENANT_LOG_LEN: usize = 64;
+
+/// Request extension attached by the tenant middleware when a request is
+/// rejected before a tenant is resolved. Carries the raw (truncated) tenant
+/// header value so the request logger can correlate the failure.
+#[derive(Debug, Clone)]
+pub struct RejectedTenantHeader(pub String);
+
+/// Truncate a raw tenant header value to a safe length for logging.
+pub fn truncate_tenant_header(raw: &str) -> String {
+    if raw.chars().count() <= MAX_TENANT_LOG_LEN {
+        raw.to_string()
+    } else {
+        let truncated: String = raw.chars().take(MAX_TENANT_LOG_LEN).collect();
+        format!("{truncated}...")
+    }
+}
+
 /// Axum middleware function.
 ///
 /// Mount with:
@@ -59,6 +78,13 @@ pub async fn request_logger_middleware(mut req: Request<Body>, next: Next<Body>)
         .get::<ConnectInfo<SocketAddr>>()
         .map(|ci| ci.0.ip().to_string())
         .unwrap_or_else(|| "unknown".to_string());
+
+    // Tenant header recorded by the tenant middleware when it rejects a
+    // request before tenant resolution (see `RejectedTenantHeader`).
+    let rejected_tenant = req
+        .extensions()
+        .get::<RejectedTenantHeader>()
+        .map(|t| t.0.clone());
 
     // Propagate correlation ID downstream via request header so handlers and
     // sub-services can read it.
@@ -111,6 +137,7 @@ pub async fn request_logger_middleware(mut req: Request<Body>, next: Next<Body>)
             method = %method,
             path = %uri.path(),
             client_ip = %client_ip,
+            tenant = rejected_tenant.as_deref().unwrap_or("unknown"),
             body_size = request_body_size,
             body = %sanitized_body,
             "Incoming request"
@@ -124,6 +151,7 @@ pub async fn request_logger_middleware(mut req: Request<Body>, next: Next<Body>)
             method = %method,
             path = %uri.path(),
             client_ip = %client_ip,
+            tenant = rejected_tenant.as_deref().unwrap_or("unknown"),
             "Incoming request"
         );
     }
@@ -157,6 +185,7 @@ pub async fn request_logger_middleware(mut req: Request<Body>, next: Next<Body>)
         request_body_size = request_body_size,
         response_body_size = response_body_size,
         client_ip = %client_ip,
+        tenant = rejected_tenant.as_deref().unwrap_or("unknown"),
         "Outgoing response"
     );
 
@@ -298,6 +327,87 @@ mod tests {
         assert!(
             logs.contains("status=500"),
             "Expected logged status to match response status 500, got logs: {logs}"
+        );
+    }
+
+    #[test]
+    fn test_truncate_tenant_header_limits_length() {
+        let long = "a".repeat(MAX_TENANT_LOG_LEN + 10);
+        let truncated = truncate_tenant_header(&long);
+        assert!(truncated.len() <= MAX_TENANT_LOG_LEN + 3);
+        assert!(truncated.ends_with("..."));
+    }
+
+    #[tokio::test]
+    async fn test_request_logger_includes_rejected_tenant_header() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct CapturedLogs(Arc<Mutex<Vec<String>>>);
+
+        impl<S> tracing_subscriber::Layer<S> for CapturedLogs
+        where
+            S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+        {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _ctx: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                struct Visitor(String);
+                impl tracing::field::Visit for Visitor {
+                    fn record_debug(
+                        &mut self,
+                        field: &tracing::field::Field,
+                        value: &dyn std::fmt::Debug,
+                    ) {
+                        self.0
+                            .push_str(&format!(" {}={:?}", field.name(), value));
+                    }
+                }
+                let mut visitor = Visitor(String::new());
+                event.record(&mut visitor);
+                self.0.lock().unwrap().push(visitor.0);
+            }
+        }
+
+        let captured = CapturedLogs::default();
+        let subscriber = tracing_subscriber::registry().with(captured.clone());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let invalid_tenant = "invalid-tenant-header-value";
+
+        let app = Router::new()
+            .route("/test", post(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(
+                |mut req: Request<Body>, next: Next<Body>| async move {
+                    req.extensions_mut().insert(RejectedTenantHeader(
+                        truncate_tenant_header(invalid_tenant),
+                    ));
+                    next.run(req).await
+                },
+            ))
+            .layer(axum::middleware::from_fn(request_logger_middleware));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/test")
+                    .header("x-tenant-id", invalid_tenant)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let logs = captured.0.lock().unwrap().clone();
+        assert!(
+            logs.iter().any(|line| line.contains(invalid_tenant)),
+            "Log lines should include the rejected tenant header value: {:?}",
+            logs
         );
     }
 }

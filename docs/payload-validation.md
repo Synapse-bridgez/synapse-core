@@ -131,19 +131,29 @@ curl -X POST http://localhost:3000/callback \
 }
 ```
 
-### Additional Properties
+### Additional Properties (Unknown Fields)
+
+Unknown fields are rejected strictly: any property that is not part of the
+expected schema produces a validation error that names the offending field.
+The error is not a generic `400`; the response body identifies the field so
+clients can fix typos or stale fields immediately.
 
 ```json
 {
   "error": "Payload validation failed",
   "details": [
     {
-      "field": "",
-      "message": "Additional properties are not allowed (\"unknown_field\" was unexpected)"
+      "field": "/unknown_field",
+      "message": "unknown field \"unknown_field\" is not allowed"
     }
   ]
 }
 ```
+
+The same strict behaviour applies to the GraphQL input validation layer
+(`src/graphql/input_validation.rs` and `src/graphql/validation.rs`): payloads
+containing fields outside the expected input schema are rejected, and the
+returned error names the offending field.
 
 ### Invalid JSON
 

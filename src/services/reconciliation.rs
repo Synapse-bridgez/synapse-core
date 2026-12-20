@@ -89,6 +89,13 @@ struct ChainPayment {
     memo: Option<String>,
 }
 
+/// Tenant configuration fetched once per tenant per reconciliation batch.
+#[derive(Debug, Clone)]
+struct TenantConfig {
+    stellar_account: String,
+    config: Option<String>,
+}
+
 pub struct ReconciliationService {
     horizon_client: HorizonClient,
     pool: PgPool,
@@ -139,11 +146,24 @@ impl ReconciliationService {
             }
         }
 
+        // Fetch tenant configuration once per distinct tenant in this batch
+        // rather than re-querying inside the per-row loop below.
+        let mut tenant_configs: HashMap<String, TenantConfig> = HashMap::new();
+        for tx in &db_txs {
+            if !tenant_configs.contains_key(&tx.stellar_account) {
+                let config = self.fetch_tenant_config(&tx.stellar_account).await?;
+                tenant_configs.insert(tx.stellar_account.clone(), config);
+            }
+        }
+
         // Find discrepancies
         let mut missing_on_chain = Vec::new();
         let mut amount_mismatches = Vec::new();
 
         for tx in &db_txs {
+            let _config = tenant_configs
+                .get(&tx.stellar_account)
+                .expect("tenant config fetched above for every tenant in the batch");
             if let Some(memo) = &tx.memo {
                 if let Some(payment) = chain_by_memo.get(memo) {
                     // Check amount match
@@ -231,6 +251,22 @@ impl ReconciliationService {
         );
 
         Ok(report)
+    }
+
+    /// Fetch the configuration for a single tenant (keyed by its Stellar
+    /// account). Called once per distinct tenant per reconciliation batch.
+    async fn fetch_tenant_config(&self, account: &str) -> anyhow::Result<TenantConfig> {
+        let row = sqlx::query_as::<_, (Option<String>,)>(
+            "SELECT config FROM tenant_configs WHERE stellar_account = $1",
+        )
+        .bind(account)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        Ok(TenantConfig {
+            stellar_account: account.to_string(),
+            config: row.and_then(|(config,)| config),
+        })
     }
 
     async fn fetch_db_transactions(

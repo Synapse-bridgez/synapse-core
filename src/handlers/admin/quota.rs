@@ -25,7 +25,7 @@ pub struct TenantQuotaView {
 /// since unknown JSON fields are ignored by default.
 #[derive(Debug, Deserialize)]
 pub struct SetQuotaRequest {
-    pub custom_limit: Option<u32>,
+    pub custom_limit: Option<i64>,
 }
 
 fn make_manager(redis_url: &str) -> Result<QuotaManager, AppError> {
@@ -131,7 +131,7 @@ pub async fn set_tenant_quota(
         )
     })?;
 
-    if custom_limit == 0 {
+    if custom_limit <= 0 {
         return Err(AppError::BadRequest(
             "custom_limit must be greater than 0: a non-positive per-minute limit \
              would make every request fail the quota check"
@@ -139,7 +139,11 @@ pub async fn set_tenant_quota(
         ));
     }
 
-    let new_limit = custom_limit as i32;
+    let new_limit = i32::try_from(custom_limit).map_err(|_| {
+        AppError::BadRequest(
+            "custom_limit is out of range: it must fit in a 32-bit signed integer".to_string(),
+        )
+    })?;
 
     let updated_limit = crate::db::queries::update_tenant_rate_limit(
         &state.app_state.db,
