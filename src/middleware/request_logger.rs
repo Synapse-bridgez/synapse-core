@@ -159,12 +159,13 @@ pub async fn request_logger_middleware(mut req: Request<Body>, next: Next<Body>)
     // -----------------------------------------------------------------------
     // 4. Run the inner handler
     // -----------------------------------------------------------------------
+    let inner_start = Instant::now();
     let mut response = next.run(req).await;
 
     // -----------------------------------------------------------------------
     // 5. Log response
     // -----------------------------------------------------------------------
-    let latency = start.elapsed();
+    let latency = inner_start.elapsed();
     let status = response.status();
 
     // Approximate response body size from Content-Length header
@@ -262,6 +263,70 @@ mod tests {
         assert_eq!(
             returned_id, custom_id,
             "Middleware should echo back the caller-supplied correlation ID"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_request_logger_logs_response_status() {
+        use std::sync::{Arc, Mutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        struct BufferWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for BufferWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> MakeWriter<'a> for Buffer {
+            type Writer = BufferWriter;
+
+            fn make_writer(&'a self) -> Self::Writer {
+                BufferWriter(self.0.clone())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .finish();
+
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let app = Router::new()
+            .route(
+                "/fail",
+                post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
+            )
+            .layer(axum::middleware::from_fn(request_logger_middleware));
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/fail")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("status=500"),
+            "Expected logged status to match response status 500, got logs: {logs}"
         );
     }
 

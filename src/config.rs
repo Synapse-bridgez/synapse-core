@@ -475,14 +475,14 @@ fn parse_allowed_ips(raw: &str) -> anyhow::Result<AllowedIps> {
         .split(',')
         .map(str::trim)
         .filter(|entry| !entry.is_empty())
-        .map(str::parse::<IpNet>)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "invalid config ALLOWED_IPS={}: {e}",
-                redact_value("ALLOWED_IPS", value)
-            )
-        })?;
+        .map(|entry| {
+            entry.parse::<IpNet>().map_err(|e| {
+                anyhow::anyhow!(
+                    "invalid config ALLOWED_IPS entry {entry:?}: {e}"
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
 
     if cidrs.is_empty() {
         anyhow::bail!(
@@ -576,5 +576,31 @@ mod database_url_tests {
             .to_string();
         assert!(err.contains("DATABASE_URL"), "got: {err}");
         assert!(!err.contains("hunter2"), "secret value leaked: {err}");
+    }
+}
+
+#[cfg(test)]
+mod allowed_ips_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_malformed_cidr_and_names_the_entry() {
+        let err = parse_allowed_ips("10.0.0.0/8, 10.0.0.0/33").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("10.0.0.0/33"), "unexpected message: {msg}");
+    }
+
+    #[test]
+    fn accepts_valid_cidr_list() {
+        let parsed = parse_allowed_ips("10.0.0.0/8, 192.168.1.0/24").unwrap();
+        match parsed {
+            AllowedIps::Cidrs(cidrs) => assert_eq!(cidrs.len(), 2),
+            AllowedIps::Any => panic!("expected CIDR list"),
+        }
+    }
+
+    #[test]
+    fn accepts_wildcard() {
+        assert!(matches!(parse_allowed_ips("*").unwrap(), AllowedIps::Any));
     }
 }

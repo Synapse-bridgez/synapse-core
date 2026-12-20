@@ -6,6 +6,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 /// Error message returned when a cursor is malformed or cannot be used.
 const INVALID_CURSOR_ERROR: &str = "Invalid cursor format";
 
+/// Marker used to encode a `NULL` sort key inside a cursor.
+const NULL_CURSOR_MARKER: &str = "__NULL__";
+
 /// Cursor-based pagination parameters
 #[derive(Debug, Clone)]
 pub struct CursorPagination {
@@ -110,6 +113,73 @@ impl CursorPagination {
             }
             _ => STANDARD.encode(value),
         }
+    }
+
+    /// Encodes an optional sort key as a cursor.
+    ///
+    /// Non-null keys keep the exact same encoding as [`Self::encode_cursor`] so
+    /// existing cursors remain valid. A `None` key is encoded with a dedicated
+    /// null marker that round-trips back to `None` via
+    /// [`Self::decode_optional_cursor`].
+    pub fn encode_optional_cursor(value: Option<&str>) -> String {
+        match value {
+            Some(v) => Self::encode_cursor(v),
+            None => STANDARD.encode(NULL_CURSOR_MARKER),
+        }
+    }
+
+    /// Decodes a cursor produced by [`Self::encode_optional_cursor`].
+    ///
+    /// Returns `Ok(None)` when the cursor carries the null marker, and
+    /// `Ok(Some(value))` otherwise.
+    pub fn decode_optional_cursor(cursor: &str) -> Result<Option<String>, String> {
+        let decoded = Self::decode_cursor(cursor)?;
+        if decoded == NULL_CURSOR_MARKER {
+            Ok(None)
+        } else {
+            Ok(Some(decoded))
+        }
+    }
+
+    /// Builds the `WHERE` clause fragment for cursor pagination on a sort key
+    /// column.
+    ///
+    /// Rows whose sort key is `NULL` are included in the result set. The
+    /// comparison is written so that a `NULL` key never evaluates to `NULL`
+    /// (which would silently drop the row):
+    ///
+    /// * Forward (`after`): `(col > $cursor OR col IS NULL)` when the cursor
+    ///   key is non-null, and `col IS NULL` when the cursor key is null.
+    /// * Backward (`before`): `(col < $cursor OR col IS NULL)` when the cursor
+    ///   key is non-null, and `col IS NULL` when the cursor key is null.
+    ///
+    /// The ordering of non-null values is unchanged, and the cursor format for
+    /// non-null keys is identical to [`Self::encode_cursor`].
+    pub fn build_where_clause(&self, column: &str) -> Result<Option<String>, String> {
+        let (cursor, forward) = if self.is_backward() {
+            (self.decoded_before.as_deref(), false)
+        } else {
+            (self.decoded_after.as_deref(), true)
+        };
+
+        let Some(cursor) = cursor else {
+            return Ok(None);
+        };
+
+        let key = Self::decode_optional_cursor(cursor)?;
+        let clause = match (key, forward) {
+            (None, _) => format!("{column} IS NULL"),
+            (Some(value), true) => {
+                let escaped = value.replace('\'', "''");
+                format!("({column} > '{escaped}' OR {column} IS NULL)")
+            }
+            (Some(value), false) => {
+                let escaped = value.replace('\'', "''");
+                format!("({column} < '{escaped}' OR {column} IS NULL)")
+            }
+        };
+
+        Ok(Some(clause))
     }
 
     /// Encodes a value as a cursor scoped to a tenant.
@@ -401,5 +471,106 @@ mod tests {
             CursorPagination::decode_cursor_with_sort(&legacy, Some("created_at:asc")).unwrap();
         assert_eq!(value, "tx:1");
         assert!(sort_key.is_none());
+    }
+
+    #[test]
+    fn test_optional_cursor_roundtrip_null() {
+        let encoded = CursorPagination::encode_optional_cursor(None);
+        let decoded = CursorPagination::decode_optional_cursor(&encoded).unwrap();
+        assert_eq!(decoded, None);
+    }
+
+    #[test]
+    fn test_optional_cursor_roundtrip_non_null_unchanged() {
+        let encoded = CursorPagination::encode_optional_cursor(Some("transaction:123"));
+        assert_eq!(encoded, CursorPagination::encode_cursor("transaction:123"));
+        let decoded = CursorPagination::decode_optional_cursor(&encoded).unwrap();
+        assert_eq!(decoded.as_deref(), Some("transaction:123"));
+    }
+
+    #[test]
+    fn test_where_clause_includes_nulls_for_non_null_cursor() {
+        let after = CursorPagination::encode_optional_cursor(Some("b"));
+        let pagination = CursorPagination::new(Some(after), None, Some(2), None).unwrap();
+        let clause = pagination.build_where_clause("sort_key").unwrap().unwrap();
+        assert_eq!(clause, "(sort_key > 'b' OR sort_key IS NULL)");
+    }
+
+    #[test]
+    fn test_where_clause_for_null_cursor() {
+        let after = CursorPagination::encode_optional_cursor(None);
+        let pagination = CursorPagination::new(Some(after), None, Some(2), None).unwrap();
+        let clause = pagination.build_where_clause("sort_key").unwrap().unwrap();
+        assert_eq!(clause, "sort_key IS NULL");
+    }
+
+    #[test]
+    fn test_where_clause_backward_includes_nulls() {
+        let before = CursorPagination::encode_optional_cursor(Some("d"));
+        let pagination = CursorPagination::new(None, Some(before), None, Some(2)).unwrap();
+        let clause = pagination.build_where_clause("sort_key").unwrap().unwrap();
+        assert_eq!(clause, "(sort_key < 'd' OR sort_key IS NULL)");
+    }
+
+    #[test]
+    fn test_where_clause_absent_without_cursor() {
+        let pagination = CursorPagination::new(None, None, Some(2), None).unwrap();
+        assert!(pagination.build_where_clause("sort_key").unwrap().is_none());
+    }
+
+    /// Simulates a table whose sort key may be `NULL`, ordered with NULLs last,
+    /// and pages through it using the cursor WHERE clause semantics.
+    #[test]
+    fn test_pagination_with_null_sort_keys_visits_every_row_once() {
+        // Fixture: non-null keys sorted ascending, followed by NULL keys.
+        let fixture: Vec<(i64, Option<&str>)> = vec![
+            (1, Some("a")),
+            (2, Some("b")),
+            (3, Some("c")),
+            (4, None),
+            (5, None),
+        ];
+
+        let page_size = 2usize;
+        let mut seen: Vec<i64> = Vec::new();
+        let mut cursor: Option<Option<String>> = None;
+
+        loop {
+            // Apply the WHERE clause semantics: include rows after the cursor
+            // key, plus all NULL rows when the cursor key is non-null.
+            let remaining: Vec<&(i64, Option<&str>)> = fixture
+                .iter()
+                .filter(|(_, key)| match &cursor {
+                    None => true,
+                    Some(None) => key.is_none(),
+                    Some(Some(c)) => match key {
+                        Some(k) => k > c.as_str(),
+                        None => true,
+                    },
+                })
+                .collect();
+
+            if remaining.is_empty() {
+                break;
+            }
+
+            let page: Vec<&(i64, Option<&str>)> =
+                remaining.into_iter().take(page_size).collect();
+
+            for (id, _) in &page {
+                seen.push(*id);
+            }
+
+            let last_key = page.last().unwrap().1.map(|s| s.to_string());
+            cursor = Some(last_key);
+
+            if page.len() < page_size {
+                break;
+            }
+        }
+
+        let expected: Vec<i64> = fixture.iter().map(|(id, _)| *id).collect();
+        assert_eq!(seen, expected);
+        assert_eq!(seen.len(), fixture.len());
     }
 }

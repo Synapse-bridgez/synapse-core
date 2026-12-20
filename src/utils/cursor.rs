@@ -2,8 +2,12 @@ use base64::{engine::general_purpose, Engine as _};
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+/// Marker used in the cursor payload to represent a NULL sort key.
+pub const NULL_MARKER: &str = "null";
+
 /// Cursor helpers: encode/decode a (created_at, id) tuple into a base64 string.
 /// Format used internally: "{created_at_rfc3339}|{uuid}" then base64 encoded.
+/// A NULL sort key is encoded as "{NULL_MARKER}|{uuid}".
 /// When a sort key is provided, format is "{created_at_rfc3339}|{uuid}|{sort_key}".
 pub fn encode(created_at: DateTime<Utc>, id: Uuid) -> String {
     encode_with_sort(created_at, id, None)
@@ -19,8 +23,26 @@ pub fn encode_with_sort(created_at: DateTime<Utc>, id: Uuid, sort_key: Option<&s
     general_purpose::STANDARD.encode(s)
 }
 
+/// Encode a cursor whose sort key may be NULL.
+pub fn encode_opt(created_at: Option<DateTime<Utc>>, id: Uuid) -> String {
+    match created_at {
+        Some(ts) => encode(ts, id),
+        None => {
+            let s = format!("{}|{}", NULL_MARKER, id);
+            general_purpose::STANDARD.encode(s)
+        }
+    }
+}
+
 pub fn decode(cursor: &str) -> Result<(DateTime<Utc>, Uuid), String> {
-    let (ts, id, _) = decode_with_sort(cursor, None)?;
+    let (ts, id) = decode_opt(cursor)?;
+    let ts = ts.ok_or_else(|| "missing timestamp in cursor".to_string())?;
+    Ok((ts, id))
+}
+
+/// Decode a cursor whose sort key may be NULL.
+pub fn decode_opt(cursor: &str) -> Result<(Option<DateTime<Utc>>, Uuid), String> {
+    let (ts, id, _) = decode_opt_with_sort(cursor, None)?;
     Ok((ts, id))
 }
 
@@ -34,6 +56,17 @@ pub fn decode_with_sort(
     cursor: &str,
     expected_sort: Option<&str>,
 ) -> Result<(DateTime<Utc>, Uuid, Option<String>), String> {
+    let (ts, id, sort_key) = decode_opt_with_sort(cursor, expected_sort)?;
+    let ts = ts.ok_or_else(|| "missing timestamp in cursor".to_string())?;
+    Ok((ts, id, sort_key))
+}
+
+/// Decodes a cursor whose sort key may be NULL, validating the embedded sort key when
+/// `expected_sort` is provided.
+fn decode_opt_with_sort(
+    cursor: &str,
+    expected_sort: Option<&str>,
+) -> Result<(Option<DateTime<Utc>>, Uuid, Option<String>), String> {
     let decoded = general_purpose::STANDARD
         .decode(cursor)
         .map_err(|e| format!("base64 decode error: {e}"))?;
@@ -55,9 +88,15 @@ pub fn decode_with_sort(
         }
     }
 
-    let ts = DateTime::parse_from_rfc3339(ts_str)
-        .map_err(|e| format!("timestamp parse error: {e}"))?
-        .with_timezone(&Utc);
+    let ts = if ts_str == NULL_MARKER {
+        None
+    } else {
+        Some(
+            DateTime::parse_from_rfc3339(ts_str)
+                .map_err(|e| format!("timestamp parse error: {e}"))?
+                .with_timezone(&Utc),
+        )
+    };
     let id = Uuid::parse_str(id_str).map_err(|e| format!("uuid parse error: {e}"))?;
     Ok((ts, id, sort_key))
 }
@@ -111,6 +150,29 @@ mod tests {
         let result = decode(&cursor);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("timestamp parse error"));
+    }
+
+    #[test]
+    fn test_cursor_null_marker_roundtrip() {
+        let id = Uuid::new_v4();
+        let cursor = encode_opt(None, id);
+        let (decoded_ts, decoded_id) = decode_opt(&cursor).unwrap();
+        assert_eq!(decoded_ts, None);
+        assert_eq!(id, decoded_id);
+        // The strict decoder must reject a null sort key.
+        assert!(decode(&cursor).is_err());
+    }
+
+    #[test]
+    fn test_cursor_non_null_format_unchanged() {
+        let created_at = Utc::now();
+        let id = Uuid::new_v4();
+        let expected = general_purpose::STANDARD.encode(format!("{}|{}", created_at.to_rfc3339(), id));
+        assert_eq!(encode(created_at, id), expected);
+        assert_eq!(encode_opt(Some(created_at), id), expected);
+        let (decoded_ts, decoded_id) = decode_opt(&expected).unwrap();
+        assert_eq!(decoded_ts, Some(created_at));
+        assert_eq!(id, decoded_id);
     }
 
     #[test]

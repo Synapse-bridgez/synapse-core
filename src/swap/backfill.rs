@@ -15,6 +15,7 @@
 
 use crate::db::backfill_queries::BackfillSourceRow;
 use crate::db::models::{SwapOrder, SwapQuote};
+use crate::validation::schemas::validate_amount;
 use chrono::{Duration, Utc};
 use sqlx::types::BigDecimal;
 use uuid::Uuid;
@@ -52,30 +53,38 @@ pub enum BackfillOutcome {
     Created(BackfillRecord),
     /// The row has no usable fiat amount and was skipped (issue #1623).
     SkippedNullAmount,
+    /// The row's amount failed validation (zero or negative, issue #1811).
+    /// Carries the record identifier so the runner can report it.
+    RejectedInvalidAmount { record_id: Uuid, reason: String },
 }
 
-/// Tally of a backfill batch: how many rows were created and how many were
-/// skipped because their fiat amount was null.
+/// Tally of a backfill batch: how many rows were created, how many were
+/// skipped because their fiat amount was null, and how many were rejected
+/// because their amount was zero or negative.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct BackfillBatchSummary {
     pub created: usize,
     pub skipped_null_amount: usize,
+    pub rejected_invalid_amount: usize,
 }
 
 impl BackfillBatchSummary {
     /// Total number of source rows considered by the batch.
     pub fn total(&self) -> usize {
-        self.created + self.skipped_null_amount
+        self.created + self.skipped_null_amount + self.rejected_invalid_amount
     }
 }
 
 /// Map a batch of source rows, skipping (and counting) rows whose fiat amount
-/// is null instead of aborting the whole batch.
+/// is null or invalid instead of aborting the whole batch.
 ///
 /// A null amount cannot be represented as a `BigDecimal`, so such rows are
 /// reported as [`BackfillOutcome::SkippedNullAmount`] and never reach the
-/// quote/order mapping.  The returned summary lets the runner report the skip
-/// count at the end of the run.
+/// quote/order mapping.  Rows with a zero or negative amount are rejected via
+/// the shared live-swap amount constraint and reported as
+/// [`BackfillOutcome::RejectedInvalidAmount`] with their record identifier;
+/// each rejected identifier is logged.  The returned summary lets the runner
+/// report the counts at the end of the run.
 pub fn map_batch(
     rows: &[BackfillSourceRow],
     dest_asset: &str,
@@ -92,6 +101,14 @@ pub fn map_batch(
             BackfillOutcome::SkippedNullAmount => {
                 summary.skipped_null_amount += 1;
             }
+            BackfillOutcome::RejectedInvalidAmount { record_id, reason } => {
+                summary.rejected_invalid_amount += 1;
+                tracing::warn!(
+                    record_id = %record_id,
+                    reason = %reason,
+                    "rejecting backfill record with invalid amount"
+                );
+            }
         }
     }
 
@@ -99,11 +116,21 @@ pub fn map_batch(
 }
 
 /// Map a single source row, returning [`BackfillOutcome::SkippedNullAmount`]
-/// when the row's fiat amount is null.
+/// when the row's fiat amount is null, or
+/// [`BackfillOutcome::RejectedInvalidAmount`] when the amount is zero or
+/// negative.
 pub fn map_row(row: &BackfillSourceRow, dest_asset: &str) -> BackfillOutcome {
-    if row.amount.is_none() {
+    let Some(amount) = row.amount.as_ref() else {
         return BackfillOutcome::SkippedNullAmount;
+    };
+
+    if let Err(reason) = validate_amount(amount) {
+        return BackfillOutcome::RejectedInvalidAmount {
+            record_id: row.id,
+            reason,
+        };
     }
+
     BackfillOutcome::Created(map_transaction_to_backfill_record(row, dest_asset))
 }
 
@@ -277,5 +304,44 @@ mod tests {
         assert_eq!(order_meta["backfill"], serde_json::json!(true));
         let quote_meta = record.quote.metadata.as_ref().unwrap();
         assert_eq!(quote_meta["backfill"], serde_json::json!(true));
+    }
+
+    fn row_with_amount(amount: &str) -> BackfillSourceRow {
+        let mut row = sample_row();
+        row.amount = Some(amount.parse::<BigDecimal>().unwrap());
+        row
+    }
+
+    #[test]
+    fn rejects_zero_and_negative_amounts_and_inserts_nothing() {
+        let zero_row = row_with_amount("0");
+        let negative_row = row_with_amount("-5");
+        let valid_row = sample_row();
+
+        let rows = vec![zero_row.clone(), negative_row.clone(), valid_row.clone()];
+        let (records, summary) = map_batch(&rows, DEFAULT_DEST_ASSET);
+
+        // Only the valid row is mapped; the ledger receives nothing for the
+        // rejected rows.
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].order.source_amount, valid_row.amount);
+        assert_eq!(summary.created, 1);
+        assert_eq!(summary.rejected_invalid_amount, 2);
+        assert_eq!(summary.skipped_null_amount, 0);
+        assert_eq!(summary.total(), 3);
+
+        // Both rejected records are reported with their identifiers.
+        match map_row(&zero_row, DEFAULT_DEST_ASSET) {
+            BackfillOutcome::RejectedInvalidAmount { record_id, .. } => {
+                assert_eq!(record_id, zero_row.id);
+            }
+            other => panic!("expected zero amount to be rejected, got {other:?}"),
+        }
+        match map_row(&negative_row, DEFAULT_DEST_ASSET) {
+            BackfillOutcome::RejectedInvalidAmount { record_id, .. } => {
+                assert_eq!(record_id, negative_row.id);
+            }
+            other => panic!("expected negative amount to be rejected, got {other:?}"),
+        }
     }
 }

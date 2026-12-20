@@ -113,6 +113,12 @@ fn validate_env_vars(config: &Config) -> Result<()> {
         problems.push("SERVER_PORT must be greater than 0".to_string());
     }
 
+    // Validate configured IP filter ranges so a malformed CIDR fails startup
+    // instead of silently never matching.
+    if let Err(e) = crate::middleware::ip_filter::validate_cidr_list(&config.whitelisted_ips) {
+        problems.push(format!("WHITELISTED_IPS: {e}"));
+    }
+
     if problems.is_empty() {
         Ok(())
     } else {
@@ -300,5 +306,30 @@ mod tests {
             err.contains("SERVER_PORT"),
             "error should name the rejected key, got: {err}"
         );
+    }
+
+    #[test]
+    fn test_validate_env_vars_rejects_malformed_cidr() {
+        let config = Config {
+            whitelisted_ips: "10.0.0.0/33".to_string(),
+            ..test_config_base()
+        };
+
+        let err = validate_env_vars(&config).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("10.0.0.0/33"),
+            "error should name the offending entry, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn test_validate_env_vars_accepts_valid_cidr_list() {
+        let config = Config {
+            whitelisted_ips: "10.0.0.0/8, 192.168.1.0/24".to_string(),
+            ..test_config_base()
+        };
+
+        assert!(validate_env_vars(&config).is_ok());
     }
 }
