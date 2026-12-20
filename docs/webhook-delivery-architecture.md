@@ -56,10 +56,7 @@ implements today; it is documented as-is.
 
 - **Attempt count**: `MAX_ATTEMPTS = 5` (`webhook_dispatcher.rs`). `attempt_count`
   is incremented *before* the outcome is evaluated, so a delivery gets at most
-  5 HTTP attempts in total (the initial send plus 4 retries). The 5th failed
-  attempt takes the `attempt_count >= MAX_ATTEMPTS` branch: the delivery is
-  marked `status='failed'` and copied into `webhook_delivery_dlq` with its full
-  attempt history.
+  5 HTTP attempts in total (the initial send plus 4 retries).
 - **Backoff shape**: exponential, computed in `handle_failure` as
   `BASE_DELAY_SECS * 2^attempt_count` with `BASE_DELAY_SECS = 10` seconds, then
   passed through `crate::utils::retry::apply_jitter`, which applies a ±25%
@@ -71,6 +68,13 @@ implements today; it is documented as-is.
   The jittered delay is added to `now` to produce `next_attempt_at`; the row
   stays `status='pending'` and is picked up by the next poll cycle that finds
   it due.
+- **Permanent failure**: a delivery is permanently failed only when
+  `attempt_count >= MAX_ATTEMPTS` (i.e. the 5th failed attempt). That attempt
+  takes the `attempt_count >= MAX_ATTEMPTS` branch: the delivery is marked
+  `status='failed'` and copied into `webhook_delivery_dlq` with its full
+  attempt history. Non-2xx responses, transport errors and timeouts are all
+  treated identically as retryable failures until the attempt budget is
+  exhausted; there is no status-code-based permanent-failure shortcut.
 - **Timeout**: the dispatcher's `reqwest::Client` is built with a 10s request
   timeout (`HttpClient::builder().timeout(Duration::from_secs(10))`), so a
   hung endpoint counts as a failed attempt after 10s and enters the same
