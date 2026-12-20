@@ -23,6 +23,17 @@ fn stellar_account_pattern() -> &'static Regex {
     PATTERN.get_or_init(|| Regex::new(r"^[G][A-Z0-9]{55}$").expect("Invalid regex pattern"))
 }
 
+/// Builds a dotted field path from an optional parent path and a field name.
+///
+/// For example, `build_field_path(Some("input"), "amount")` returns
+/// `"input.amount"`, while `build_field_path(None, "amount")` returns `"amount"`.
+pub fn build_field_path(parent: Option<&str>, field_name: &str) -> String {
+    match parent {
+        Some(parent) if !parent.is_empty() => format!("{}.{}", parent, field_name),
+        _ => field_name.to_string(),
+    }
+}
+
 /// Validates a string field for length and allowed characters.
 ///
 /// # Arguments
@@ -58,6 +69,18 @@ pub fn validate_string_field(
     }
 
     Ok(())
+}
+
+/// Validates a string field nested under a parent path, reporting the full
+/// dotted path (e.g. `input.amount`) in any error message.
+pub fn validate_string_field_at(
+    parent_path: Option<&str>,
+    field_name: &str,
+    value: &str,
+    max_length: usize,
+) -> Result<(), String> {
+    let path = build_field_path(parent_path, field_name);
+    validate_string_field(&path, value, max_length)
 }
 
 /// Validates an asset code.
@@ -133,6 +156,17 @@ pub fn validate_uuid(field_name: &str, uuid_str: &str) -> Result<Uuid, String> {
     }
 }
 
+/// Validates a UUID field nested under a parent path, reporting the full
+/// dotted path (e.g. `input.amount`) in any error message.
+pub fn validate_uuid_at(
+    parent_path: Option<&str>,
+    field_name: &str,
+    uuid_str: &str,
+) -> Result<Uuid, String> {
+    let path = build_field_path(parent_path, field_name);
+    validate_uuid(&path, uuid_str)
+}
+
 /// Validates pagination limit parameter.
 ///
 /// # Arguments
@@ -153,6 +187,13 @@ pub fn validate_limit(limit: Option<i64>) -> Result<usize, String> {
     }
 
     Ok(limit as usize)
+}
+
+/// Validates a pagination limit nested under a parent path, reporting the full
+/// dotted path (e.g. `input.limit`) in any error message.
+pub fn validate_limit_at(parent_path: Option<&str>, limit: Option<i64>) -> Result<usize, String> {
+    let path = build_field_path(parent_path, "limit");
+    validate_limit(limit).map_err(|err| format!("{}: {}", path, err))
 }
 
 /// Validates pagination offset parameter.

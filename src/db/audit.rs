@@ -159,29 +159,40 @@ impl AuditLog {
 // Paginated listing
 // ---------------------------------------------------------------------------
 
-/// SQL used to page through `audit_logs`. Pagination is pushed into the
-/// database via `LIMIT`/`OFFSET` so large audit tables are never read end to
-/// end. Kept as a constant so tests can assert the generated query contains
-/// `LIMIT`.
+/// SQL used to page through `audit_logs` with a keyset (cursor) predicate.
+/// Pagination is pushed into the database via `LIMIT` plus a `(timestamp,
+/// entity_id)` comparison so large audit tables are never read end to end and
+/// the ordering stays stable across pages. Kept as a constant so tests can
+/// assert the generated query contains `LIMIT` and the cursor predicate.
 pub const PAGINATED_AUDIT_LOGS_QUERY: &str = r#"
     SELECT entity_id, entity_type, action, old_val, new_val, actor, timestamp
     FROM audit_logs
-    ORDER BY timestamp DESC, entity_id
-    LIMIT $1 OFFSET $2
+    WHERE ($2::timestamptz IS NULL)
+       OR (timestamp, entity_id) < ($2::timestamptz, $3::uuid)
+    ORDER BY timestamp DESC, entity_id DESC
+    LIMIT $1
 "#;
 
 /// Fetch a single page of audit log entries, ordered newest first.
 ///
-/// `limit` and `offset` are applied in SQL; callers are responsible for
-/// enforcing any page-size cap before calling this.
+/// `limit` is applied in SQL; callers are responsible for enforcing any
+/// page-size cap before calling this. `cursor` is the decoded `(timestamp,
+/// entity_id)` pair from the previous page's `next_cursor`; when `None` the
+/// first page is returned.
 pub async fn list_audit_logs_paginated(
     pool: &PgPool,
     limit: i64,
-    offset: i64,
+    cursor: Option<(DateTime<Utc>, Uuid)>,
 ) -> sqlx::Result<Vec<AuditLog>> {
+    let (cursor_timestamp, cursor_entity_id) = match cursor {
+        Some((ts, id)) => (Some(ts), Some(id)),
+        None => (None, None),
+    };
+
     let rows = sqlx::query(PAGINATED_AUDIT_LOGS_QUERY)
         .bind(limit)
-        .bind(offset)
+        .bind(cursor_timestamp)
+        .bind(cursor_entity_id)
         .fetch_all(pool)
         .await?;
 
@@ -597,9 +608,10 @@ mod pagination_tests {
     use super::PAGINATED_AUDIT_LOGS_QUERY;
 
     #[test]
-    fn paginated_query_uses_sql_limit_and_offset() {
+    fn paginated_query_uses_sql_limit_and_cursor_predicate() {
         assert!(PAGINATED_AUDIT_LOGS_QUERY.contains("LIMIT"));
-        assert!(PAGINATED_AUDIT_LOGS_QUERY.contains("OFFSET"));
+        assert!(PAGINATED_AUDIT_LOGS_QUERY.contains("timestamp, entity_id) <"));
+        assert!(!PAGINATED_AUDIT_LOGS_QUERY.contains("OFFSET"));
     }
 }
 

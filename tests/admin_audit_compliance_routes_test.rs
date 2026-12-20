@@ -129,3 +129,87 @@ async fn compliance_report_generate_then_list_round_trips_over_http() {
         "the report generated above must show up in the list endpoint over the same live path"
     );
 }
+
+#[tokio::test]
+#[ignore = "Requires Docker for Postgres testcontainer"]
+async fn audit_search_paginates_with_cursor_and_caps_page_size() {
+    admin_env();
+    let app = TestApp::new().await;
+    let client = reqwest::Client::new();
+
+    // Request an absurdly large page size; the endpoint must cap it.
+    let first_res = client
+        .get(format!(
+            "{}/admin/audit/search?limit=100000",
+            app.base_url
+        ))
+        .bearer_auth(ADMIN_KEY)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(first_res.status(), 200);
+    let first: serde_json::Value = first_res.json().await.unwrap();
+
+    let first_data = first
+        .get("data")
+        .and_then(|v| v.as_array())
+        .expect("audit search response must contain a data array");
+    assert!(
+        first_data.len() <= 100,
+        "page size must be capped at the documented maximum (100), got {}",
+        first_data.len()
+    );
+
+    let next_cursor = first
+        .get("next_cursor")
+        .and_then(|v| v.as_str())
+        .expect("first page must return a next_cursor when more records exist");
+
+    let second_res = client
+        .get(format!(
+            "{}/admin/audit/search?limit=100000&cursor={}",
+            app.base_url, next_cursor
+        ))
+        .bearer_auth(ADMIN_KEY)
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(second_res.status(), 200);
+    let second: serde_json::Value = second_res.json().await.unwrap();
+
+    let second_data = second
+        .get("data")
+        .and_then(|v| v.as_array())
+        .expect("second audit search response must contain a data array");
+    assert!(
+        second_data.len() <= 100,
+        "second page size must also be capped at the documented maximum (100), got {}",
+        second_data.len()
+    );
+
+    // The cursor must advance: the second page must not repeat the first page's
+    // records, and if it returns a cursor it must differ from the first one.
+    if let Some(second_cursor) = second.get("next_cursor").and_then(|v| v.as_str()) {
+        assert_ne!(
+            second_cursor, next_cursor,
+            "next_cursor must advance between pages"
+        );
+    }
+
+    let first_ids: Vec<&str> = first_data
+        .iter()
+        .filter_map(|r| r.get("id").and_then(|v| v.as_str()))
+        .collect();
+    let second_ids: Vec<&str> = second_data
+        .iter()
+        .filter_map(|r| r.get("id").and_then(|v| v.as_str()))
+        .collect();
+    for id in &second_ids {
+        assert!(
+            !first_ids.contains(id),
+            "second page must not repeat record {id} from the first page"
+        );
+    }
+}

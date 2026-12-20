@@ -1,6 +1,7 @@
 use crate::db::pool_manager::PoolManager;
 use crate::error::AppError;
 use crate::utils::cursor as cursor_util;
+use crate::utils::sanitize;
 use axum::{
     extract::{Query, State},
     http::{HeaderValue, StatusCode},
@@ -15,6 +16,7 @@ use tracing::instrument;
 
 #[derive(Debug, Deserialize)]
 pub struct SearchQuery {
+    pub q: Option<String>,
     pub status: Option<String>,
     pub asset_code: Option<String>,
     pub min_amount: Option<String>,
@@ -33,6 +35,19 @@ pub async fn search_transactions(
     tenant_id: uuid::Uuid,
 ) -> Result<impl IntoResponse, AppError> {
     let limit = params.limit.unwrap_or(25).min(100);
+
+    let q = match params.q {
+        Some(ref value) => {
+            let trimmed = sanitize::sanitize_string(value);
+            if trimmed.is_empty() {
+                return Err(AppError::BadRequest(
+                    "Invalid 'q': query must not be empty or whitespace-only".to_string(),
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
 
     let decoded_cursor = if let Some(ref c) = params.cursor {
         match cursor_util::decode(c) {
@@ -87,6 +102,7 @@ pub async fn search_transactions(
     let (pool, replica_used) = pool_manager.read_pool().await;
     let (total, transactions) = crate::db::queries::search_transactions_for_tenant(
         pool,
+        q.as_deref(),
         params.status.as_deref(),
         params.asset_code.as_deref(),
         min_amount.as_ref(),
@@ -139,4 +155,28 @@ pub async fn search_transactions_wrapper(
         tenant.tenant_id,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn whitespace_only_q_is_rejected() {
+        let params = SearchQuery {
+            q: Some("   \t\n ".to_string()),
+            status: None,
+            asset_code: None,
+            min_amount: None,
+            max_amount: None,
+            from: None,
+            to: None,
+            stellar_account: None,
+            cursor: None,
+            limit: None,
+        };
+
+        let trimmed = sanitize::sanitize_string(params.q.as_deref().unwrap());
+        assert!(trimmed.is_empty());
+    }
 }
