@@ -42,6 +42,7 @@ The Database module provides pooled connections via `src/db/mod.rs` and `src/db/
 - `create_pool` builds a PostgreSQL pool with statement timeout and idle timeout configured from application settings.
 - Each connection is warmed up with `SELECT 1` during startup.
 - The warm-up step is intentionally fail-open: failures are logged but do not make pool creation brittle.
+- When reconnection attempts are exhausted, the returned error includes the last attempt's underlying cause (via the error source chain or formatted message) so failures can be diagnosed from logs. Connection strings and credentials are never included in that error.
 
 ### Statement timeouts
 

@@ -8,6 +8,25 @@ use tokio::sync::RwLock;
 /// How long a pool waits for a free connection before giving up.
 const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Number of attempts made when establishing a pool connection.
+const CONNECT_MAX_ATTEMPTS: u32 = 3;
+
+/// Base delay between connection attempts; doubled on each retry.
+const CONNECT_RETRY_BASE_DELAY: Duration = Duration::from_millis(100);
+
+/// A pool could not be established after exhausting its reconnection attempts.
+///
+/// The last underlying connection error is preserved as the `source` so the
+/// failure can be diagnosed from logs. The database URL and credentials are
+/// never included.
+#[derive(Debug, thiserror::Error)]
+#[error("pool unavailable after {attempts} connection attempts: {source}")]
+pub struct PoolUnavailableError {
+    pub attempts: u32,
+    #[source]
+    pub source: sqlx::Error,
+}
+
 /// A connection could not be acquired from a pool.
 ///
 /// Carries what an operator needs to tell "the pool is too small" from "the
@@ -134,10 +153,18 @@ impl PoolManager {
         max_connections: u32,
         stats_ttl: Duration,
     ) -> Result<Self, sqlx::Error> {
-        let primary = build_pool(primary_url, max_connections).await?;
+        let primary = connect_with_retries(CONNECT_MAX_ATTEMPTS, || {
+            build_pool(primary_url, max_connections)
+        })
+        .await
+        .map_err(|err| err.source)?;
 
         let replica = if let Some(url) = replica_url {
-            Some(build_pool(url, max_connections).await?)
+            Some(
+                connect_with_retries(CONNECT_MAX_ATTEMPTS, || build_pool(url, max_connections))
+                    .await
+                    .map_err(|err| err.source)?,
+            )
         } else {
             None
         };
@@ -228,6 +255,38 @@ fn build_pool(
             Box::pin(async move { crate::db::set_session_admin_context(conn).await })
         })
         .connect(url)
+}
+
+/// Runs `attempt` up to `max_attempts` times with exponential backoff, returning
+/// the last underlying error if every attempt fails.
+async fn connect_with_retries<F, Fut, T>(
+    max_attempts: u32,
+    mut attempt: F,
+) -> Result<T, PoolUnavailableError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
+{
+    let mut delay = CONNECT_RETRY_BASE_DELAY;
+    let mut last_error: Option<sqlx::Error> = None;
+
+    for attempt_number in 1..=max_attempts {
+        match attempt().await {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                last_error = Some(err);
+                if attempt_number < max_attempts {
+                    tokio::time::sleep(delay).await;
+                    delay = delay.saturating_mul(2);
+                }
+            }
+        }
+    }
+
+    Err(PoolUnavailableError {
+        attempts: max_attempts,
+        source: last_error.expect("at least one attempt must have been made"),
+    })
 }
 
 #[cfg(test)]

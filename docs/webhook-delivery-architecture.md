@@ -83,6 +83,17 @@ implements today; it is documented as-is.
 - **Not retried**: rate-limited deliveries and deliveries rescheduled because
   the endpoint's circuit breaker is `Open` (or lost the half-open probe lease)
   are pushed to a later `next_attempt_at` **without** consuming an attempt.
+- **Permanent failures**: a non-2xx response is classified before a retry is
+  scheduled. Any 4xx response **other than 408 and 429** (e.g. 400, 401, 403,
+  404, 410, 422) is treated as a permanent failure: the delivery is marked
+  `status='failed'` immediately after that single attempt, without consuming
+  the remaining retry budget, and is routed to `webhook_delivery_dlq` like an
+  exhausted delivery. The delivery record stores the final `status` and the
+  last response code (`response_status`) so operators can see why it stopped.
+- **Retryable responses**: 5xx responses, 408 (Request Timeout) and 429 (Too
+  Many Requests) remain retryable and follow the backoff schedule above until
+  `MAX_ATTEMPTS` is reached.
+=======
 
 Replay interacts with this policy: a delivery that exhausted its 5 attempts
 sits in the DLQ, and replaying it (see `docs/webhook-replay.md`) starts a fresh

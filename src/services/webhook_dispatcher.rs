@@ -629,12 +629,14 @@ impl WebhookDispatcher {
                         response_body = %truncate_for_log(&resp_body, MAX_LOGGED_RESPONSE_BODY_BYTES),
                         "Webhook delivery failed with non-2xx response"
                     );
+                    let retryable = is_retryable_status(status_code);
                     self.handle_failure(
                         delivery,
                         new_attempt_count,
                         now,
                         Some(status_code),
                         Some(resp_body),
+                        retryable,
                     )
                     .await?;
                     Ok(false)
@@ -654,8 +656,15 @@ impl WebhookDispatcher {
                 )
                 .await?;
 
-                self.handle_failure(delivery, new_attempt_count, now, None, Some(err_msg))
-                    .await?;
+                self.handle_failure(
+                    delivery,
+                    new_attempt_count,
+                    now,
+                    None,
+                    Some(err_msg),
+                    true,
+                )
+                .await?;
                 Ok(false)
             }
         }
@@ -702,6 +711,8 @@ impl WebhookDispatcher {
 
     /// Handle a failed delivery attempt.
     ///
+    /// * If `retryable` is false (a permanent 4xx rejection): mark the
+    ///   delivery `failed` immediately without scheduling a retry.
     /// * If `attempt_count < MAX_ATTEMPTS`: schedule a retry with exponential
     ///   backoff and keep the status as `pending`.
     /// * If `attempt_count >= MAX_ATTEMPTS`: move the delivery to the DLQ table
@@ -713,13 +724,24 @@ impl WebhookDispatcher {
         now: chrono::DateTime<Utc>,
         response_status: Option<i32>,
         response_body: Option<String>,
+        retryable: bool,
     ) -> anyhow::Result<()> {
         // Every failed delivery (transport error, timeout, or non-2xx response)
         // ends up here, so these two log lines are the failure logs. Both carry
         // `delivery_id` so a failure can be matched to its `webhook_deliveries`
         // row and replayed by id, plus the HTTP status when there was one
         // (`None` means the request never got a response).
-        let (new_status, next_attempt_at) = if attempt_count >= MAX_ATTEMPTS {
+        let exhausted = attempt_count >= MAX_ATTEMPTS;
+        let (new_status, next_attempt_at) = if !retryable {
+            tracing::warn!(
+                delivery_id = %delivery.id,
+                endpoint_id = %delivery.endpoint_id,
+                attempt_count = attempt_count,
+                response_status = ?response_status,
+                "Webhook delivery rejected with permanent status, not retrying"
+            );
+            ("failed", None)
+        } else if exhausted {
             tracing::warn!(
                 delivery_id = %delivery.id,
                 endpoint_id = %delivery.endpoint_id,
@@ -767,8 +789,9 @@ impl WebhookDispatcher {
         .execute(&self.pool)
         .await?;
 
-        // Route to DLQ on exhaustion
-        if attempt_count >= MAX_ATTEMPTS {
+        // Route to DLQ on exhaustion (but not for permanent rejections, which
+        // stop immediately with a failed record).
+        if retryable && exhausted {
             self.route_to_dlq(delivery, attempt_count, response_status, response_body)
                 .await?;
         }
@@ -1299,6 +1322,18 @@ impl WebhookDispatcher {
     }
 }
 
+/// Classify whether an HTTP response status is retryable.
+///
+/// 4xx responses other than 408 (Request Timeout) and 429 (Too Many Requests)
+/// are permanent rejections and must not be retried. 5xx responses, 408, 429,
+/// and any other non-2xx status remain retryable.
+fn is_retryable_status(status_code: i32) -> bool {
+    if (400..500).contains(&status_code) {
+        return status_code == 408 || status_code == 429;
+    }
+    true
+}
+
 /// Signature versions supported by the webhook system.
 const SIGNATURE_VERSION: &str = "v1";
 
@@ -1448,6 +1483,26 @@ mod tests {
             "Signature hex should contain only valid hex characters"
         );
         assert_eq!(hex_part.len(), 64, "SHA256 hex should be 64 characters");
+    }
+
+    #[test]
+    fn test_permanent_4xx_statuses_are_not_retryable() {
+        assert!(!is_retryable_status(400));
+        assert!(!is_retryable_status(401));
+        assert!(!is_retryable_status(403));
+        assert!(!is_retryable_status(404));
+        assert!(!is_retryable_status(410));
+        assert!(!is_retryable_status(422));
+    }
+
+    #[test]
+    fn test_retryable_statuses() {
+        assert!(is_retryable_status(408));
+        assert!(is_retryable_status(429));
+        assert!(is_retryable_status(500));
+        assert!(is_retryable_status(502));
+        assert!(is_retryable_status(503));
+        assert!(is_retryable_status(504));
     }
 
     #[test]
@@ -1685,6 +1740,146 @@ mod tests {
             .query_async(&mut conn)
             .await
             .unwrap();
+    }
+
+    /// A 400 response is a permanent rejection: it must not be retried, and
+    /// the delivery record must end up `failed` with the response code stored.
+    #[ignore = "Requires Postgres"]
+    #[tokio::test]
+    async fn test_400_response_results_in_failed_delivery_without_retry() {
+        let database_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/test".to_string());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect(&database_url)
+            .await
+            .unwrap();
+        let dispatcher = WebhookDispatcher::new(pool.clone(), &test_redis_url()).unwrap();
+
+        let endpoint_id = Uuid::new_v4();
+        let transaction_id = Uuid::new_v4();
+        let delivery_id = Uuid::new_v4();
+
+        sqlx::query(
+            r#"
+            INSERT INTO webhook_endpoints
+                (id, url, secret, event_types, enabled, max_delivery_rate)
+            VALUES ($1, 'http://127.0.0.1:1/reject', 'secret', ARRAY['transaction.completed'], true, 100)
+            "#,
+        )
+        .bind(endpoint_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            r#"
+            INSERT INTO webhook_deliveries
+                (id, endpoint_id, transaction_id, event_type, payload, status, attempt_count, next_attempt_at)
+            VALUES ($1, $2, $3, 'transaction.completed', '{}'::jsonb, 'pending', 0, NOW())
+            "#,
+        )
+        .bind(delivery_id)
+        .bind(endpoint_id)
+        .bind(transaction_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let delivery = dispatcher.get_delivery(delivery_id).await.unwrap();
+        let endpoint: WebhookEndpoint =
+            sqlx::query_as("SELECT * FROM webhook_endpoints WHERE id = $1")
+                .bind(endpoint_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+
+        // Simulate a permanent 400 rejection.
+        dispatcher
+            .handle_failure(&delivery, 1, Utc::now(), Some(400), Some("bad request".into()), false)
+            .await
+            .unwrap();
+
+        let updated = dispatcher.get_delivery(delivery_id).await.unwrap();
+        assert_eq!(updated.status, "failed");
+        assert_eq!(updated.attempt_count, 1);
+        assert_eq!(updated.response_status, Some(400));
+        assert!(updated.next_attempt_at.is_none());
+
+        let _ = sqlx::query("DELETE FROM webhook_deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM webhook_endpoints WHERE id = $1")
+            .bind(endpoint_id)
+            .execute(&pool)
+            .await;
+    }
+
+    /// A 503 response is retryable: the delivery stays `pending` with a
+    /// future `next_attempt_at` and the response code recorded.
+    #[ignore = "Requires Postgres"]
+    #[tokio::test]
+    async fn test_503_response_is_retried() {
+        let database_url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://postgres:postgres@localhost:5432/test".to_string());
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect(&database_url)
+            .await
+            .unwrap();
+        let dispatcher = WebhookDispatcher::new(pool.clone(), &test_redis_url()).unwrap();
+
+        let endpoint_id = Uuid::new_v4();
+        let transaction_id = Uuid::new_v4();
+        let delivery_id = Uuid::new_v4();
+
+        sqlx::query(
+            r#"
+            INSERT INTO webhook_endpoints
+                (id, url, secret, event_types, enabled, max_delivery_rate)
+            VALUES ($1, 'http://127.0.0.1:1/unavailable', 'secret', ARRAY['transaction.completed'], true, 100)
+            "#,
+        )
+        .bind(endpoint_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        sqlx::query(
+            r#"
+            INSERT INTO webhook_deliveries
+                (id, endpoint_id, transaction_id, event_type, payload, status, attempt_count, next_attempt_at)
+            VALUES ($1, $2, $3, 'transaction.completed', '{}'::jsonb, 'pending', 0, NOW())
+            "#,
+        )
+        .bind(delivery_id)
+        .bind(endpoint_id)
+        .bind(transaction_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let delivery = dispatcher.get_delivery(delivery_id).await.unwrap();
+
+        // Simulate a retryable 503 response.
+        dispatcher
+            .handle_failure(&delivery, 1, Utc::now(), Some(503), Some("unavailable".into()), true)
+            .await
+            .unwrap();
+
+        let updated = dispatcher.get_delivery(delivery_id).await.unwrap();
+        assert_eq!(updated.status, "pending");
+        assert_eq!(updated.attempt_count, 1);
+        assert_eq!(updated.response_status, Some(503));
+        assert!(updated.next_attempt_at.is_some());
+
+        let _ = sqlx::query("DELETE FROM webhook_deliveries WHERE id = $1")
+            .bind(delivery_id)
+            .execute(&pool)
+            .await;
+        let _ = sqlx::query("DELETE FROM webhook_endpoints WHERE id = $1")
+            .bind(endpoint_id)
+            .execute(&pool)
+            .await;
     }
 
     /// Part E.2 regression: once a breaker is past its reset timeout,
