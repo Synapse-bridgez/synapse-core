@@ -29,6 +29,9 @@ pub enum InputValidationError {
 
     #[error("Additional properties are not allowed (\"{field}\" was unexpected)")]
     UnknownField { field: String },
+
+    #[error("Field '{field}' is required and cannot be null")]
+    RequiredFieldNull { field: &'static str },
 }
 
 impl InputValidationError {

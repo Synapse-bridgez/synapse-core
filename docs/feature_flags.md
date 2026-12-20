@@ -23,6 +23,11 @@ The feature flags system allows toggling functionality at runtime without redepl
    - `get_flags` — list flags (`GET /admin/flags`)
    - `update_flag` — toggle a flag (`PUT /admin/flags/:name`, body `{"enabled": bool}`)
 
+4. **Example handlers** (`src/handlers/feature_flag_examples.rs`)
+   - Demonstrate flag checks and go through the cached lookup path exposed by
+     `FeatureFlagService`, so repeated requests for the same flag do not hit
+     the database
+
 ## API
 
 All functions are methods on `FeatureFlagService`, available as
