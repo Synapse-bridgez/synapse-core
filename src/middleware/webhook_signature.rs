@@ -30,6 +30,7 @@
 use crate::cache::webhook::{
     validate_timestamp_within, verify_signature, WebhookSecurityError, DEFAULT_REPLAY_WINDOW_SECS,
 };
+use crate::telemetry::webhook::record_signature_failure;
 use crate::AppState;
 use axum::{
     body::Body,
@@ -133,7 +134,13 @@ fn rejection(status: StatusCode, error: WebhookSecurityError) -> Response {
 /// Returns 401 with a body that names the missing header. The handler is
 /// never invoked.
 fn missing_signature_rejection() -> Response {
-    tracing::warn!("webhook_signature: rejected inbound anchor request without signature header");
+    record_signature_failure("missing_header");
+    let error = AuthError::InvalidCredentials("missing X-Webhook-Signature header".to_string());
+    tracing::warn!(
+        error = %error,
+        code = error.code(),
+        "webhook_signature: rejected inbound anchor request without signature header"
+    );
     (
         StatusCode::UNAUTHORIZED,
         Json(json!({ "error": "missing X-Webhook-Signature header" })),
@@ -181,6 +188,7 @@ pub async fn verify_anchor_signature(
     {
         Some(v) => v.to_string(),
         None => {
+            record_signature_failure("expired_timestamp");
             return rejection(
                 StatusCode::UNAUTHORIZED,
                 WebhookSecurityError::InvalidTimestamp,
@@ -219,11 +227,13 @@ pub async fn verify_anchor_signature(
     if let Err(e) =
         validate_timestamp_within(&timestamp, WebhookSignatureConfig::current().replay_window_secs)
     {
+        record_signature_failure("expired_timestamp");
         return rejection(StatusCode::UNAUTHORIZED, e);
     }
 
     let window_secs = replay_window_secs();
     if let Err(e) = check_replay_window(&timestamp, window_secs) {
+        record_signature_failure("expired_timestamp");
         tracing::warn!(
             window_secs,
             "webhook_signature: timestamp outside replay window"
@@ -247,6 +257,7 @@ pub async fn verify_anchor_signature(
         .any(|secret| verify_signature(secret.as_bytes(), &timestamp, &bytes, &signature).is_ok());
 
     if !verified {
+        record_signature_failure("invalid_signature");
         return rejection(
             StatusCode::UNAUTHORIZED,
             WebhookSecurityError::InvalidSignature,
@@ -473,6 +484,27 @@ mod tests {
             .unwrap();
         let res = app.oneshot(req).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    #[ignore = "Requires DATABASE_URL"]
+    async fn bad_signature_increments_failure_counter() {
+        let app = test_app("s3cr3t").await;
+        let body = b"{\"stellar_account\":\"G...\"}";
+        let ts = now_secs().to_string();
+
+        let before = crate::telemetry::webhook::signature_failure_count("invalid_signature");
+        let req = Request::builder()
+            .method("POST")
+            .uri("/callback")
+            .header(TIMESTAMP_HEADER, ts)
+            .header(SIGNATURE_HEADER, "sha256=deadbeef")
+            .body(Body::from(body.to_vec()))
+            .unwrap();
+        let res = app.oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        let after = crate::telemetry::webhook::signature_failure_count("invalid_signature");
+        assert_eq!(after, before + 1);
     }
 
     #[tokio::test]
