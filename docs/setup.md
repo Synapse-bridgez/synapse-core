@@ -30,6 +30,23 @@ The script will:
 
 If you prefer to set things up manually, follow the steps below.
 
+### `cargo xtask setup`
+
+You can also bootstrap the environment with the xtask command:
+
+```bash
+cargo xtask setup
+```
+
+This copies the repository's `.env.development` template into place. If a
+`.env.development` file already exists, setup leaves it untouched and prints a
+short note saying it was skipped, so your local database URL and port
+customisations are preserved. To overwrite an existing file, pass `--force`:
+
+```bash
+cargo xtask setup --force
+```
+
 ---
 
 ## Prerequisites
@@ -83,6 +100,11 @@ SERVER_PORT=3000
 DATABASE_URL=postgres://synapse:synapse@localhost:5432/synapse
 STELLAR_HORIZON_URL=https://horizon-testnet.stellar.org
 ```
+
+> The table above covers only the most common settings. For the complete list of
+> environment variables read by the service — including types, defaults, and
+> required/optional status — see the
+> [Configuration Reference](configuration-reference.md).
 
 ### Multi-Region Failover Configuration
 
@@ -249,6 +271,8 @@ The dev compose file mounts source code as volumes and uses `cargo-watch` to reb
 ```bash
 docker compose -f docker-compose.dev.yml up
 ```
+
+On the first run, the app container waits for the Postgres healthcheck (`pg_isready`) to pass before starting, so you won't hit a connection error while the database is still initializing.
 
 This starts:
 

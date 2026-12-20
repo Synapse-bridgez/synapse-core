@@ -87,6 +87,9 @@ POST /admin/webhooks/replay/:transaction_id
 **Path Parameters:**
 - `transaction_id`: UUID of the transaction to replay
 
+**Query Parameters:**
+- `limit` (optional, default: 100, max: 1000): Maximum number of historical deliveries to consider when replaying. The time range and status filters are applied in SQL, and the query is bounded by this limit so a wide window cannot load unbounded rows. Values above the maximum are clamped to 1000.
+
 **Request Body:**
 ```json
 {
@@ -101,9 +104,12 @@ POST /admin/webhooks/replay/:transaction_id
   "success": true,
   "message": "Webhook replayed successfully",
   "dry_run": false,
-  "replayed_at": "2026-02-23T11:00:00Z"
+  "replayed_at": "2026-02-23T11:00:00Z",
+  "truncated": false
 }
 ```
+
+When the number of matching deliveries exceeds the `limit`, the response sets `"truncated": true` to indicate that only the first `limit` deliveries were processed. Narrow the time range or raise the `limit` (up to the maximum) to process more deliveries.
 
 ### Batch Replay Webhooks
 

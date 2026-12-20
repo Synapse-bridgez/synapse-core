@@ -50,6 +50,46 @@ check_case "unsafe fixture (unguarded TYPE change on sensitive column) is flagge
 check_case "safe fixture (guarded TYPE change on sensitive column) passes" \
   "$FIXTURES_DIR/safe-guarded-sensitive-type-change" "pass"
 
+# Missing directory should fail with a clear message naming the path.
+set +e
+missing_output=$("$CHECK_SCRIPT" "$FIXTURES_DIR/does-not-exist" 2>&1)
+missing_status=$?
+set -e
+if [[ "$missing_status" -eq 0 ]]; then
+  echo "FAIL: missing migrations directory — expected non-zero exit, got 0"
+  echo "--- output ---"
+  echo "$missing_output"
+  FAILURES=$((FAILURES + 1))
+elif ! echo "$missing_output" | grep -q "$FIXTURES_DIR/does-not-exist"; then
+  echo "FAIL: missing migrations directory — error message did not include the missing path"
+  echo "--- output ---"
+  echo "$missing_output"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "OK: missing migrations directory fails loudly with path"
+fi
+
+# Empty directory should fail with a clear message naming the path.
+empty_dir=$(mktemp -d)
+set +e
+empty_output=$("$CHECK_SCRIPT" "$empty_dir" 2>&1)
+empty_status=$?
+set -e
+rm -rf "$empty_dir"
+if [[ "$empty_status" -eq 0 ]]; then
+  echo "FAIL: empty migrations directory — expected non-zero exit, got 0"
+  echo "--- output ---"
+  echo "$empty_output"
+  FAILURES=$((FAILURES + 1))
+elif ! echo "$empty_output" | grep -q "$empty_dir"; then
+  echo "FAIL: empty migrations directory — error message did not include the empty path"
+  echo "--- output ---"
+  echo "$empty_output"
+  FAILURES=$((FAILURES + 1))
+else
+  echo "OK: empty migrations directory fails loudly with path"
+fi
+
 if [[ "$FAILURES" -gt 0 ]]; then
   echo "$FAILURES fixture test(s) failed."
   exit 1

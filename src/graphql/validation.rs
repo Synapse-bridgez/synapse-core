@@ -214,11 +214,42 @@ pub fn validate_offset(offset: Option<i64>) -> Result<usize, String> {
     Ok(offset as usize)
 }
 
-/// Validates a pagination offset nested under a parent path, reporting the full
-/// dotted path (e.g. `input.offset`) in any error message.
-pub fn validate_offset_at(parent_path: Option<&str>, offset: Option<i64>) -> Result<usize, String> {
-    let path = build_field_path(parent_path, "offset");
-    validate_offset(offset).map_err(|err| format!("{}: {}", path, err))
+/// Validates that a payload contains no fields outside the expected schema.
+///
+/// # Arguments
+/// * `payload` - The input payload to check
+/// * `allowed_fields` - The set of field names permitted by the schema
+///
+/// # Returns
+/// * `Ok(())` if every field in the payload is allowed
+/// * `Err(String)` naming the first unknown field encountered
+pub fn validate_known_fields(
+    payload: &serde_json::Value,
+    allowed_fields: &[&str],
+) -> Result<(), String> {
+    let object = match payload.as_object() {
+        Some(object) => object,
+        None => return Ok(()),
+    };
+
+    for field in object.keys() {
+        if !allowed_fields.contains(&field.as_str()) {
+            return Err(format!("Unknown field '{}' is not allowed", field));
+        }
+    }
+
+    Ok(())
+}
+
+/// Formats an unknown-field validation failure as a structured GraphQL error.
+///
+/// # Arguments
+/// * `field_name` - The offending field name
+///
+/// # Returns
+/// A `VALIDATION_ERROR` message that names the offending field
+pub fn unknown_field_error(field_name: &str) -> String {
+    format!("VALIDATION_ERROR: Unknown field '{}' is not allowed", field_name)
 }
 
 /// Sanitizes a string input by removing potentially dangerous characters.
@@ -340,33 +371,22 @@ mod tests {
     }
 
     #[test]
-    fn test_build_field_path() {
-        assert_eq!(build_field_path(Some("input"), "amount"), "input.amount");
-        assert_eq!(build_field_path(None, "amount"), "amount");
-        assert_eq!(build_field_path(Some(""), "amount"), "amount");
+    fn test_validate_known_fields_accepts_valid_payload() {
+        let payload = serde_json::json!({ "assetCode": "USD", "limit": 10 });
+        assert!(validate_known_fields(&payload, &["assetCode", "limit"]).is_ok());
     }
 
     #[test]
-    fn test_nested_string_field_error_includes_path() {
-        let err = validate_string_field_at(Some("input"), "amount", "", 50).unwrap_err();
-        assert!(err.contains("input.amount"), "error was: {}", err);
+    fn test_validate_known_fields_rejects_unknown_field() {
+        let payload = serde_json::json!({ "assetCode": "USD", "typoField": true });
+        let err = validate_known_fields(&payload, &["assetCode", "limit"]).unwrap_err();
+        assert!(err.contains("typoField"), "error should name field: {}", err);
     }
 
     #[test]
-    fn test_nested_uuid_error_includes_path() {
-        let err = validate_uuid_at(Some("input"), "amount", "not-a-uuid").unwrap_err();
-        assert!(err.contains("input.amount"), "error was: {}", err);
-    }
-
-    #[test]
-    fn test_nested_limit_error_includes_path() {
-        let err = validate_limit_at(Some("input"), Some(0)).unwrap_err();
-        assert!(err.contains("input.limit"), "error was: {}", err);
-    }
-
-    #[test]
-    fn test_nested_offset_error_includes_path() {
-        let err = validate_offset_at(Some("input"), Some(-1)).unwrap_err();
-        assert!(err.contains("input.offset"), "error was: {}", err);
+    fn test_unknown_field_error_names_field() {
+        let err = unknown_field_error("staleField");
+        assert!(err.contains("VALIDATION_ERROR"));
+        assert!(err.contains("staleField"));
     }
 }

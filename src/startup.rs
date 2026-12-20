@@ -62,6 +62,7 @@ pub async fn validate_environment(config: &Config, pool: &PgPool) -> Result<Vali
     // Validate environment variables
     if let Err(e) = validate_env_vars(config) {
         report.environment = false;
+        tracing::error!(error = %e, "startup configuration validation failed");
         report.errors.push(format!("Environment: {e}"));
     }
 
@@ -91,16 +92,22 @@ fn validate_env_vars(config: &Config) -> Result<()> {
     // single pass instead of one restart per key.
     let mut problems: Vec<String> = Vec::new();
 
-    if config.database_url.is_empty() {
+    if config.database_url.as_str().is_empty() {
         problems.push("DATABASE_URL is empty".to_string());
     }
     if config.stellar_horizon_url.is_empty() {
         problems.push("STELLAR_HORIZON_URL is empty".to_string());
     } else if let Err(e) = url::Url::parse(&config.stellar_horizon_url) {
-        problems.push(format!("STELLAR_HORIZON_URL is not a valid URL: {e}"));
+        problems.push(format!(
+            "STELLAR_HORIZON_URL is not a valid URL (expected e.g. https://horizon-testnet.stellar.org): {e}"
+        ));
     }
     if config.redis_url.is_empty() {
         problems.push("REDIS_URL is empty".to_string());
+    } else if let Err(e) = redis::Client::open(config.redis_url.as_str()) {
+        problems.push(format!(
+            "REDIS_URL is not a valid Redis URL (expected e.g. redis://localhost:6379): {e}"
+        ));
     }
     if config.server_port == 0 {
         problems.push("SERVER_PORT must be greater than 0".to_string());
@@ -133,7 +140,8 @@ async fn validate_database(pool: &PgPool) -> Result<()> {
 }
 
 async fn validate_redis(redis_url: &str) -> Result<()> {
-    let client = redis::Client::open(redis_url).context("Invalid Redis URL")?;
+    let client = redis::Client::open(redis_url)
+        .context("REDIS_URL is not a valid Redis URL (expected e.g. redis://localhost:6379)")?;
 
     let mut conn = client
         .get_multiplexed_tokio_connection()
@@ -238,6 +246,8 @@ mod tests {
             processor_max_batch: 500,
             processor_scaling_factor: 0.5,
             slow_query_threshold_ms: 500,
+            feature_flag_cache_ttl_secs: 30,
+            feature_flag_cache_max_entries: 1024,
             settlement_max_batch_size: 10_000,
             settlement_min_tx_count: 1,
         }
@@ -257,6 +267,38 @@ mod tests {
             ..test_config_base()
         };
 
-        assert!(validate_env_vars(&config).is_err());
+        let err = validate_env_vars(&config).unwrap_err().to_string();
+        assert!(
+            err.contains("STELLAR_HORIZON_URL"),
+            "error should name the rejected key, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_env_vars_invalid_redis_url_names_key() {
+        let config = Config {
+            redis_url: "not-a-redis-url".to_string(),
+            ..test_config_base()
+        };
+
+        let err = validate_env_vars(&config).unwrap_err().to_string();
+        assert!(
+            err.contains("REDIS_URL"),
+            "error should name the rejected key, got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_env_vars_zero_port_names_key() {
+        let config = Config {
+            server_port: 0,
+            ..test_config_base()
+        };
+
+        let err = validate_env_vars(&config).unwrap_err().to_string();
+        assert!(
+            err.contains("SERVER_PORT"),
+            "error should name the rejected key, got: {err}"
+        );
     }
 }

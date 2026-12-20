@@ -6,6 +6,21 @@ set -euo pipefail
 MIGRATIONS_DIR="${1:?Usage: $0 <migrations-dir>}"
 ERRORS=0
 
+if [[ ! -d "$MIGRATIONS_DIR" ]]; then
+  echo "::error::Migrations directory not found: $MIGRATIONS_DIR" >&2
+  echo "Migration safety check failed: migrations directory does not exist: $MIGRATIONS_DIR" >&2
+  exit 1
+fi
+
+shopt -s nullglob
+sql_files=("$MIGRATIONS_DIR"/*.sql)
+shopt -u nullglob
+if [[ ${#sql_files[@]} -eq 0 ]]; then
+  echo "::error::No .sql migration files found in: $MIGRATIONS_DIR" >&2
+  echo "Migration safety check failed: no .sql files found in migrations directory: $MIGRATIONS_DIR" >&2
+  exit 1
+fi
+
 # Fixture suites this check is exercised against by
 # scripts/test-migration-safety.sh. Fail fast with a hint naming the expected
 # fixture root when one is missing, instead of silently scanning nothing.

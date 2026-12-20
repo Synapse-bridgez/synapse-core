@@ -254,9 +254,31 @@ Monitor the `/health` endpoint and these logs to detect exporter degradation ear
 
 ## Shared component health shape
 
-`ComponentHealth` (in `src/health.rs`, re-exported as `synapse_core::ComponentHealth`) is the shared shape for reporting one component: `{ "status": "ok" | "down", "latency_ms": <number, optional> }`. New probe endpoints should use it instead of defining their own struct so clients parse a single schema.
+`ComponentHealth` (in `src/health.rs`, re-exported as `synapse_core::ComponentHealth`) is the shared shape for reporting one component: `{ "status": "ok" | "down", "latency_ms": <number, optional>, "detail": <string, optional> }`. New probe endpoints should use it instead of defining their own struct so clients parse a single schema.
+
+The `detail` field is only populated on unhealthy (`"down"`) entries. It contains the name of the failing dependency followed by a short, sanitized error message describing why the probe failed (for example `"database: connection refused"`). Connection strings, credentials, and other secrets are stripped from the message before it is serialized, so the field is safe to expose to operators and monitoring clients. Healthy entries omit `detail`.
 
 The endpoints today report the database as follows, and keep their HTTP status codes (200 healthy, 503 critical dependency down):
 
-- `GET /health` reports the database as a connection status string with pool statistics, plus per-dependency entries that carry `status`, `severity` and `latency_ms`.
+- `GET /health` reports the database as a connection status string with pool statistics, plus per-dependency entries that carry `status`, `severity` and `latency_ms`. It also includes `db_latency_ms` (the database round-trip latency, in milliseconds, measured around the `SELECT 1` probe).
 - `GET /ready` reports only `{ "status": "ready" | "not_ready", "draining": <bool> }`; it does not include a database component.
+
+Example `/health` response (shape):
+
+```json
+{
+  "status": "healthy",
+  "version": "0.1.0",
+  "db": "connected",
+  "db_latency_ms": 3,
+  "db_pool": {
+    "active_connections": 1,
+    "idle_connections": 4,
+    "max_connections": 5,
+    "usage_percent": 20.0
+  },
+  "pending_queue_depth": 0,
+  "current_batch_size": 0,
+  "ws_connection_count": 0
+}
+```

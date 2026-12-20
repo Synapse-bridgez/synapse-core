@@ -130,6 +130,14 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+# Step 3b: Verify pg_restore exit status (if a custom-format dump was used)
+# ---------------------------------------------------------------------------
+if [[ -n "${PG_RESTORE_EXIT_CODE:-}" && "${PG_RESTORE_EXIT_CODE}" -ne 0 ]]; then
+    log "ERROR: pg_restore failed with exit code ${PG_RESTORE_EXIT_CODE}" >&2
+    exit "${PG_RESTORE_EXIT_CODE}"
+fi
+
+# ---------------------------------------------------------------------------
 # Step 4: Validate swap table integrity
 # ---------------------------------------------------------------------------
 log "Validating swap table integrity..."

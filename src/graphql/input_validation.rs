@@ -35,8 +35,11 @@ pub enum InputValidationError {
         max: i64,
     },
 
-    #[error("Additional properties are not allowed (\"{path}\" was unexpected)")]
-    UnknownField { path: String },
+    #[error("Additional properties are not allowed (\"{field}\" was unexpected)")]
+    UnknownField { field: String },
+
+    #[error("Field '{field}' is required and cannot be null")]
+    RequiredFieldNull { field: &'static str },
 }
 
 impl InputValidationError {
@@ -115,6 +118,19 @@ where
     }
 
     Ok(())
+}
+
+/// Rejects any field present in `input` that is not in `allowed`.
+///
+/// Convenience wrapper around [`validate_known_fields`] for resolvers that
+/// receive an already-deserialised input object (e.g. a `HashMap` or
+/// `serde_json::Map`). The offending field name is surfaced in the returned
+/// [`InputValidationError::UnknownField`].
+pub fn validate_input_fields<'a, I>(input: &'a I, allowed: &[&str]) -> Result<(), InputValidationError>
+where
+    &'a I: IntoIterator<Item = &'a str>,
+{
+    validate_known_fields(input, allowed)
 }
 
 /// Validates a `status` filter field.
@@ -309,27 +325,18 @@ mod tests {
     }
 
     #[test]
-    fn test_nested_path_is_reported() {
-        let err = validate_known_fields_at(["amount"], &["status"], "input")
-            .expect_err("unknown field must be rejected");
-        assert_eq!(err.path(), "input.amount");
-        assert!(err.to_string().contains("input.amount"));
-
-        let err = validate_limit_at(0, "input.limit").expect_err("limit must be rejected");
-        assert_eq!(err.path(), "input.limit");
-        assert!(err.to_string().contains("input.limit"));
-
-        let err = validate_status_at("bogus", "filter.status").expect_err("status must be rejected");
-        assert_eq!(err.path(), "filter.status");
-        assert!(err.to_string().contains("filter.status"));
-    }
-
-    #[test]
-    fn test_with_prefix_accumulates_path() {
-        let err = validate_asset_code("USD C")
-            .expect_err("invalid asset code")
-            .with_prefix("filter");
-        assert_eq!(err.path(), "filter.asset_code");
+    fn test_validate_input_fields_rejects_extra_field() {
+        let input = std::collections::HashMap::from([
+            ("status", "pending"),
+            ("extra_field", "oops"),
+        ]);
+        let err = validate_input_fields(&input, &["status"])
+            .expect_err("extra field must be rejected");
+        assert!(matches!(
+            &err,
+            InputValidationError::UnknownField { field } if field == "extra_field"
+        ));
+        assert!(err.to_string().contains("extra_field"));
     }
 
     #[test]

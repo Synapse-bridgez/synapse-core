@@ -43,6 +43,24 @@ When exceeded, the server returns `429 Too Many Requests` with a `Retry-After` h
 
 ---
 
+## API Versioning
+
+Requests may target a versioned API path (`/v1/...` or `/v2/...`). The supported
+versions are **v1** and **v2**.
+
+If a request contains an unrecognised version segment (for example `/v3/...`),
+the versioning middleware rejects it with a `4xx` response whose body lists the
+supported versions:
+
+```json
+{ "error": "Unsupported API version 'v3'. Supported versions: v1, v2" }
+```
+
+Requests without a version segment are unaffected and keep their existing
+behaviour.
+
+---
+
 ## Health & Readiness
 
 ### `GET /health`

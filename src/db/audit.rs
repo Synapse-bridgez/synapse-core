@@ -478,6 +478,131 @@ pub async fn run_retention(
     }))
 }
 
+/// Default maximum number of audit records buffered before an automatic flush.
+pub const DEFAULT_AUDIT_BATCH_SIZE: usize = 100;
+
+/// Default interval between background audit log flush attempts.
+pub const DEFAULT_AUDIT_FLUSH_INTERVAL_SECS: u64 = 5;
+
+pub fn audit_flush_interval() -> std::time::Duration {
+    let secs = std::env::var("AUDIT_LOG_FLUSH_INTERVAL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_AUDIT_FLUSH_INTERVAL_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum AuditBatchError {
+    #[error("audit log flush failed: {0}")]
+    FlushFailed(String),
+}
+
+/// Sink used by `AuditLogBatcher` to persist a batch of records.
+///
+/// This abstraction allows tests to verify batching behavior (e.g. single
+/// acquisition/flush call per batch) without requiring a database.
+#[async_trait::async_trait]
+pub trait AuditLogSink: Send + Sync {
+    async fn write_batch(&self, records: &[AuditLog]) -> Result<(), String>;
+}
+
+/// Postgres-backed sink that writes a batch in a single transaction.
+pub struct PgAuditLogSink {
+    pool: PgPool,
+}
+
+impl PgAuditLogSink {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+}
+
+#[async_trait::async_trait]
+impl AuditLogSink for PgAuditLogSink {
+    async fn write_batch(&self, records: &[AuditLog]) -> Result<(), String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        for record in records {
+            sqlx::query(
+                r#"
+                INSERT INTO audit_logs (entity_id, entity_type, action, old_val, new_val, actor)
+                VALUES ($1, $2, $3, $4, $5, $6)
+                "#,
+            )
+            .bind(record.entity_id)
+            .bind(&record.entity_type)
+            .bind(&record.action)
+            .bind(&record.old_val)
+            .bind(&record.new_val)
+            .bind(&record.actor)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}
+
+/// Buffers audit records and flushes them as a single batch.
+pub struct AuditLogBatcher {
+    sink: std::sync::Arc<dyn AuditLogSink>,
+    buffer: tokio::sync::Mutex<Vec<AuditLog>>,
+    max_batch_size: usize,
+}
+
+impl AuditLogBatcher {
+    pub fn new(sink: std::sync::Arc<dyn AuditLogSink>, max_batch_size: usize) -> Self {
+        Self {
+            sink,
+            buffer: tokio::sync::Mutex::new(Vec::new()),
+            max_batch_size: max_batch_size.max(1),
+        }
+    }
+
+    /// Queue a record. Flushes automatically when the batch size is reached.
+    pub async fn enqueue(&self, record: AuditLog) -> Result<(), AuditBatchError> {
+        let should_flush = {
+            let mut buf = self.buffer.lock().await;
+            buf.push(record);
+            buf.len() >= self.max_batch_size
+        };
+        if should_flush {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    /// Flush buffered records using a single sink call (one DB transaction).
+    ///
+    /// On failure, the batch is restored to the buffer and the error is returned.
+    pub async fn flush(&self) -> Result<usize, AuditBatchError> {
+        let batch = {
+            let mut buf = self.buffer.lock().await;
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            std::mem::take(&mut *buf)
+        };
+
+        match self.sink.write_batch(&batch).await {
+            Ok(()) => Ok(batch.len()),
+            Err(e) => {
+                let mut buf = self.buffer.lock().await;
+                let mut restored = batch;
+                restored.extend(std::mem::take(&mut *buf));
+                *buf = restored;
+                Err(AuditBatchError::FlushFailed(e))
+            }
+        }
+    }
+
+    pub async fn pending_len(&self) -> usize {
+        self.buffer.lock().await.len()
+    }
+}
+
 #[cfg(test)]
 mod pagination_tests {
     use super::PAGINATED_AUDIT_LOGS_QUERY;
@@ -487,5 +612,87 @@ mod pagination_tests {
         assert!(PAGINATED_AUDIT_LOGS_QUERY.contains("LIMIT"));
         assert!(PAGINATED_AUDIT_LOGS_QUERY.contains("timestamp, entity_id) <"));
         assert!(!PAGINATED_AUDIT_LOGS_QUERY.contains("OFFSET"));
+    }
+}
+
+#[cfg(test)]
+mod batcher_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    struct CountingSink {
+        calls: AtomicUsize,
+        records_written: AtomicUsize,
+        fail: bool,
+    }
+
+    impl CountingSink {
+        fn new(fail: bool) -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+                records_written: AtomicUsize::new(0),
+                fail,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AuditLogSink for CountingSink {
+        async fn write_batch(&self, records: &[AuditLog]) -> Result<(), String> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.fail {
+                return Err("simulated flush failure".to_string());
+            }
+            self.records_written
+                .fetch_add(records.len(), Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn sample_record() -> AuditLog {
+        AuditLog::new(
+            Uuid::nil(),
+            ENTITY_TRANSACTION,
+            "status_update",
+            Some(json!({"status": "pending"})),
+            Some(json!({"status": "completed"})),
+            "system",
+        )
+    }
+
+    #[tokio::test]
+    async fn flush_writes_n_records_in_single_sink_call() {
+        let sink = Arc::new(CountingSink::new(false));
+        let batcher = AuditLogBatcher::new(sink.clone(), 100);
+
+        for _ in 0..5 {
+            batcher.enqueue(sample_record()).await.unwrap();
+        }
+        assert_eq!(batcher.pending_len().await, 5);
+        assert_eq!(sink.calls.load(Ordering::SeqCst), 0);
+
+        let flushed = batcher.flush().await.unwrap();
+        assert_eq!(flushed, 5);
+        assert_eq!(sink.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(sink.records_written.load(Ordering::SeqCst), 5);
+        assert_eq!(batcher.pending_len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn flush_failure_returns_error_and_does_not_discard_batch() {
+        let sink = Arc::new(CountingSink::new(true));
+        let batcher = AuditLogBatcher::new(sink.clone(), 100);
+
+        for _ in 0..3 {
+            batcher.enqueue(sample_record()).await.unwrap();
+        }
+        assert_eq!(batcher.pending_len().await, 3);
+
+        let err = batcher.flush().await.unwrap_err();
+        assert!(err.to_string().contains("simulated flush failure"));
+        // Batch must not be lost.
+        assert_eq!(batcher.pending_len().await, 3);
+        assert_eq!(sink.records_written.load(Ordering::SeqCst), 0);
     }
 }

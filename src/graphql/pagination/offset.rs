@@ -2,6 +2,11 @@
 
 use crate::graphql::pagination::{DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE};
 
+/// Returns the canonical cursor sort-key mismatch error used across pagination modules.
+pub fn sort_key_mismatch_error(expected: &str, actual: &str) -> String {
+    format!("cursor sort key mismatch: expected '{expected}', got '{actual}'")
+}
+
 /// Offset-based pagination parameters
 #[derive(Debug, Clone)]
 pub struct OffsetPagination {
