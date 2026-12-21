@@ -1,12 +1,8 @@
 # Unified State Machine Diagrams
 
-Canonical state and transition names, tables, and validation rules live in [`docs/state-machine.md`](docs/state-machine.md). This file keeps the visual diagrams. Names below match `src/validation/state_machine.rs` and `src/validation/state_transitions.rs`.
+Canonical state and transition names are in [`docs/state-machine.md`](docs/state-machine.md).
 
 ## Transaction Status State Machine
-
-Transaction states: `pending`, `processing`, `completed`, `failed`, `dlq`.
-
-Allowed pairs are `TRANSACTION_TRANSITIONS`. See the [valid transaction transitions](docs/state-machine.md#valid-transaction-transitions).
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -15,23 +11,30 @@ Allowed pairs are `TRANSACTION_TRANSITIONS`. See the [valid transaction transiti
 
                               dlq
                                │
-                               │ (requeue)
-                               v
-                            pending ──────────────→ processing
-                              │ │                       │
-                              │ │                       ├─→ completed
-                              │ │                       │
-                              │ │                       └─→ failed
+                               ├──────────────┐
+                               │              │
+                               v              │
+                            pending ─────────┴─→ processing
+                              │ │                    │
+                              │ │                    ├─→ completed
+                              │ │                    │
+                              │ │                    └─→ failed
                               │ │
                               │ │  (reprocess)
                               │ └──────────────────────→ pending
                               │
                               └─→ completed
-
+                              
                               └─→ failed
 
-failed ─→ pending   (reprocess)
-dlq ─→ pending      (requeue)
+Valid Transitions (7 total):
+├─ pending → processing       ✓
+├─ pending → completed        ✓
+├─ pending → failed           ✓
+├─ processing → completed     ✓
+├─ processing → failed        ✓
+├─ failed → pending           ✓ (reprocess)
+└─ dlq → pending              ✓ (requeue)
 
 Same-state transitions: Always valid (idempotent)
 └─ X → X for any state      ✓
@@ -39,20 +42,21 @@ Same-state transitions: Always valid (idempotent)
 
 ## Settlement Status State Machine
 
-Settlement states: `completed`, `pending_review`, `disputed`, `adjusted`, `voided`.
-
-Allowed pairs are `SETTLEMENT_TRANSITIONS`. See the [valid settlement transitions](docs/state-machine.md#valid-settlement-transitions).
-
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │                   SETTLEMENT STATES                              │
 └─────────────────────────────────────────────────────────────────┘
 
-completed ─→ pending_review ─┬─→ disputed ─┬─→ adjusted ─→ completed
-                             │             │
-                             │             └─→ voided
-                             ├─→ voided
-                             └─→ completed
+           voided ◄───────────────┐
+             │                    │
+             │                    │
+completed ───┤                    ├─→ pending_review
+             │                    │
+             │                    ├─→ disputed ────┬─→ adjusted
+             │                    │                │
+             └────────────────────┴────────────────┴─→ completed
+
+Settlement transitions: see [`docs/state-machine.md`](docs/state-machine.md#settlement-state-machine).
 
 Same-state transitions: Always valid (idempotent)
 └─ X → X for any state          ✓
@@ -63,36 +67,43 @@ Same-state transitions: Always valid (idempotent)
 ### Settlement Dispute Path
 ```
 completed ─→ pending_review ─→ disputed ─→ adjusted ─→ completed
+  (settle)    (to review)    (disputed)   (adjusted)   (final)
 ```
 
 ### Settlement Void Path
 ```
 completed ─→ pending_review ─→ voided
+  (settle)    (to review)     (released)
 ```
 
 ### Settlement Cancel Review
 ```
 completed ─→ pending_review ─→ completed
+  (settle)    (to review)     (cancel)
 ```
 
 ### Settlement Adjustment Path (Full)
 ```
 completed ─→ pending_review ─→ disputed ─→ adjusted ─→ completed
+  (settle)    (to review)    (disputed)   (adjust $)   (final)
 ```
 
 ### Transaction Normal Flow
 ```
 pending ─→ processing ─→ completed
+ (new)    (processing)   (confirmed)
 ```
 
 ### Transaction Failure Path
 ```
 pending ─→ processing ─→ failed ─→ pending
+ (new)    (processing)  (failed)  (reprocess)
 ```
 
 ### Transaction DLQ Recovery
 ```
 dlq ─→ pending ─→ processing ─→ completed
+ (x)  (requeue)  (processing)  (confirmed)
 ```
 
 ## TOCTOU Race Fix Diagram
@@ -117,7 +128,7 @@ COMMIT ✓                        UPDATE status=voided
                                   WHERE id=123 (no guard!)
 Result: status='voided'         COMMIT ✓
   (Should be 'disputed'!)
-  ❌ WRONG! voided→disputed invalid!
+  ❌ WRONG! Voided→Disputed invalid!
 ```
 
 ### After (Safe)
