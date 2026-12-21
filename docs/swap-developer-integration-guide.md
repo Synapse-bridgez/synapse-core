@@ -12,7 +12,8 @@ A narrative walkthrough for tenant developers integrating against the Phase 2 Sy
 6. [Cancelling an Order](#cancelling-an-order)
 7. [Error Handling Reference](#error-handling-reference)
 8. [Feature Flag — Swap Engine](#feature-flag--swap-engine)
-9. [Links and Further Reading](#links-and-further-reading)
+9. [Historical Backfill](#historical-backfill)
+10. [Links and Further Reading](#links-and-further-reading)
 
 ---
 
@@ -274,6 +275,20 @@ curl -s http://localhost:3000/admin/feature-flags/swap_engine?tenant_id=<your_te
 ```
 
 > **Behind a feature flag**: anything in this guide marked "⚠️ feature flag" is gated on `swap_engine` being enabled for your tenant. Calls made without the flag return a `404` as if the resource does not exist, not a permission error.
+
+---
+
+## Historical Backfill
+
+Backfill is used when completed Phase 1 fiat transactions need to appear as Phase 2 swap quotes and orders. Live traffic is handed off through `SwapHandoff` in `src/swap/mod.rs`. Historical rows are mapped by `map_transaction_to_backfill_record` in `src/swap/backfill.rs`.
+
+The mapping takes a `BackfillSourceRow` (`id`, `stellar_account`, `amount`, `asset_code`, `callback_status`, `anchor_transaction_id`, `metadata`, `created_at`, `updated_at`) and a destination asset string. `DEFAULT_DEST_ASSET` is `"XLM"`.
+
+It returns a `BackfillRecord` containing a synthetic quote and order. The quote uses a 1:1 rate and a zero fee. The order status is `filled`, with `filled_amount` equal to the source amount. Both rows carry `backfill: true` in metadata, and the order metadata includes the idempotency key `swap:{transaction_id}` — the same key used by the live hand-off.
+
+**Known gap:** `src/swap/backfill.rs` does not validate the source row or destination asset. It copies the supplied values through.
+
+Day-to-day swap operations are covered in the [Swap Operator Runbook](swap-operator-runbook.md).
 
 ---
 
