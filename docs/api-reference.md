@@ -540,6 +540,12 @@ Response `200`:
 
 All admin endpoints require `Authorization: Bearer <ADMIN_API_KEY>`.
 
+Ordering, page size, and error response shape for the audit, locks, quota,
+and reconciliation admin endpoints are documented in
+[admin-endpoint-accessibility.md](admin-endpoint-accessibility.md). That
+contract is what a keyboard or screen-reader client should use to announce
+list position and failures.
+
 ### `PATCH /admin/transactions/bulk-status`
 
 Bulk update transaction statuses (max 500 per request).
