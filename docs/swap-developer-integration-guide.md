@@ -12,7 +12,8 @@ A narrative walkthrough for tenant developers integrating against the Phase 2 Sy
 6. [Cancelling an Order](#cancelling-an-order)
 7. [Error Handling Reference](#error-handling-reference)
 8. [Feature Flag — Swap Engine](#feature-flag--swap-engine)
-9. [Links and Further Reading](#links-and-further-reading)
+9. [Historical Backfill (Phase 1 → Phase 2)](#historical-backfill-phase-1--phase-2)
+10. [Links and Further Reading](#links-and-further-reading)
 
 ---
 
@@ -274,6 +275,20 @@ curl -s http://localhost:3000/admin/feature-flags/swap_engine?tenant_id=<your_te
 ```
 
 > **Behind a feature flag**: anything in this guide marked "⚠️ feature flag" is gated on `swap_engine` being enabled for your tenant. Calls made without the flag return a `404` as if the resource does not exist, not a permission error.
+
+---
+
+## Historical Backfill (Phase 1 → Phase 2)
+
+Completed Phase 1 fiat transactions that pre-date Phase 2 can be replayed into the swap domain via the mapping helpers in `src/swap/backfill.rs`.
+
+- **When it is used:** To represent historical Phase 1 deposits as already-executed Phase 2 records without re-running live LP execution.
+- **Inputs:** A slice of `BackfillSourceRow` entries and a destination asset string (`dest_asset`, defaulting to `DEFAULT_DEST_ASSET = "XLM"` in `src/swap/backfill.rs`).
+- **Per-row mapping & validation (`map_row` / `map_batch`):**
+  - Rows with a `None` fiat amount return `BackfillOutcome::SkippedNullAmount` and are counted in `BackfillBatchSummary.skipped_null_amount` instead of aborting the batch.
+  - Rows with a zero or negative amount fail `validate_amount` and return `BackfillOutcome::RejectedInvalidAmount { record_id, reason }`, incrementing `BackfillBatchSummary.rejected_invalid_amount`.
+  - Valid rows return `BackfillOutcome::Created(BackfillRecord { quote, order })`, synthesising a par `1.0` rate (`BACKFILL_SYNTHETIC_RATE`), zero fee (`BACKFILL_FEE_AMOUNT = "0.0"`), a 60-second quote TTL (`BACKFILL_QUOTE_TTL_SECS`) to satisfy schema constraints, and timestamps anchored to `row.created_at`.
+- **Idempotency & operations:** Backfilled orders use the same `"swap:{transaction_id}"` idempotency key as `SwapHandoff::from_transaction`, paired with `ON CONFLICT DO NOTHING` in `swap_backfill_state`. For operator execution and monitoring procedures, see the [Swap Operator Runbook](swap-operator-runbook.md).
 
 ---
 
