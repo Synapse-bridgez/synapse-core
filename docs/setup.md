@@ -81,10 +81,16 @@ cd synapse-core
 
 ## 2. Environment Variables
 
-Copy the example env file and customize:
+Copy the development env template and customize it:
 
 ```bash
-cp .env.example .env
+cp .env.development .env
+```
+
+Alternatively, the xtask command copies the template automatically and skips it if a file already exists:
+
+```bash
+cargo xtask setup
 ```
 
 | Variable              | Required | Default | Description                          |
@@ -165,14 +171,32 @@ Update `DATABASE_URL` in `.env` to match your local credentials.
 
 ## 4. Run Database Migrations
 
-Migrations run **automatically** when the app starts. To run them manually:
+Install `sqlx-cli` if you don't have it:
 
 ```bash
-cargo install sqlx-cli  # if not already installed
+cargo install sqlx-cli --no-default-features --features postgres
+```
+
+Run all pending migrations against the primary database:
+
+```bash
 sqlx migrate run
 ```
 
-The migration file `migrations/20250216000000_init.sql` creates the `transactions` table and indexes. See [architecture.md](architecture.md) for the full schema.
+Create and migrate the **test database** (required for `cargo test`):
+
+```bash
+docker exec -it synapse-postgres psql -U synapse -c "CREATE DATABASE synapse_test;"
+DATABASE_URL=postgres://synapse:synapse@localhost:5432/synapse_test sqlx migrate run
+```
+
+After adding or modifying any migration file, verify it is safe for a blue-green deployment:
+
+```bash
+./scripts/check-migration-safety.sh
+```
+
+See [architecture.md](architecture.md) for the full schema.
 
 ---
 
@@ -213,6 +237,7 @@ curl http://localhost:3000/health
 
 ```bash
 docker exec -it synapse-postgres psql -U synapse -c "CREATE DATABASE synapse_test;"
+DATABASE_URL=postgres://synapse:synapse@localhost:5432/synapse_test sqlx migrate run
 ```
 
 ### Run Tests
@@ -229,6 +254,7 @@ DATABASE_URL=postgres://synapse:synapse@localhost:5432/synapse_test cargo test
 cargo fmt -- --check   # check formatting
 cargo fmt              # auto-format
 cargo clippy           # lint
+./scripts/check-migration-safety.sh  # verify migration safety before pushing
 ```
 
 ---
@@ -337,35 +363,31 @@ docker run -p 3000:3000 \
 ```
 synapse-core/
 ├── Cargo.toml               # Dependencies and workspace config
-├── .env.example              # Example environment variables
+├── .env.development          # Development environment template
 ├── docker-compose.yml        # Full-stack Docker setup
+├── docker-compose.dev.yml    # Hot-reload development setup
 ├── dockerfile                # Multi-stage Rust build
-├── migrations/
-│   └── 20250216000000_init.sql  # Initial schema migration
+├── migrations/               # SQL migration files (sqlx)
+├── scripts/
+│   ├── setup.sh              # Automated one-command setup
+│   └── check-migration-safety.sh  # Blue-green deployment safety check
 ├── docs/
 │   ├── architecture.md       # System design & module docs
 │   └── setup.md              # This file
-├── src/
-│   ├── main.rs               # Entry point, server setup, migrations
-│   ├── config.rs             # Environment variable configuration
-│   ├── error.rs              # Custom error types (planned)
-│   ├── db/
-│   │   ├── mod.rs            # Connection pool creation
-│   │   └── models.rs         # Transaction struct & tests
-│   ├── handlers/
-│   │   ├── mod.rs            # Health check handler
-│   │   └── webhook.rs        # Callback handler (planned)
-│   ├── services/
-│   │   ├── mod.rs            # Service exports (planned)
-│   │   └── transaction_processor.rs  # Business logic (planned)
-│   └── stellar/
-│       ├── mod.rs            # Stellar module exports (planned)
-│       └── client.rs         # Horizon API client (planned)
-├── tests/
-│   └── integration_test.rs   # Integration tests (planned)
-└── .github/
-    └── workflows/
-        └── rust.yml          # CI pipeline
+└── src/
+    ├── main.rs               # Entry point, server setup, migrations
+    ├── config.rs             # Environment variable configuration
+    ├── error.rs              # Custom error types
+    ├── db/
+    │   ├── mod.rs            # Connection pool creation
+    │   ├── models.rs         # Domain structs
+    │   ├── queries.rs        # Parameterised DB queries
+    │   └── audit.rs          # Audit log persistence and retention
+    ├── handlers/             # HTTP route handlers
+    ├── services/             # Business logic services
+    ├── swap/                 # Phase 2 swap engine boundary
+    └── stellar/
+        └── client.rs         # Horizon API client
 ```
 
 ---
