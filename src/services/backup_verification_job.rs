@@ -43,6 +43,11 @@ impl Job for BackupVerificationJob {
         tracing::info!("Starting weekly backup verification job");
         let started = Instant::now();
 
+        // `failure` carries the original error value so the structured type
+        // (e.g. `ChecksumMismatch`) is preserved in the job's error channel.
+        // Previously the error was converted to a plain `String` here, which
+        // lost the typed information and made it impossible for callers to
+        // downcast to `ChecksumMismatch` for alerting purposes.
         let (result, failure): (&str, Option<Box<dyn std::error::Error + Send + Sync>>) =
             match self.backup_service.list_backups().await {
                 Ok(backups) => match backups.first() {
@@ -64,18 +69,16 @@ impl Job for BackupVerificationJob {
                                 ("success", None)
                             }
                             Err(e) => {
+                                // Log at ERROR (not warn) so the mismatch is
+                                // visible in operator dashboards that filter on
+                                // severity. The structured error is propagated
+                                // as-is so callers can downcast to
+                                // `ChecksumMismatch` for structured alerting.
                                 tracing::error!(
                                     "Backup verification FAILED for {}: {e:#}",
                                     latest.filename
                                 );
-                                (
-                                    "failure",
-                                    Some(format!(
-                                        "backup verification failed for {}: {e:#}",
-                                        latest.filename
-                                    )
-                                    .into()),
-                                )
+                                ("failure", Some(e.into()))
                             }
                         }
                     }
@@ -86,7 +89,7 @@ impl Job for BackupVerificationJob {
                 },
                 Err(e) => {
                     tracing::error!("Failed to list backups: {e:#}");
-                    ("failure", Some(format!("failed to list backups: {e:#}").into()))
+                    ("failure", Some(e.into()))
                 }
             };
 
@@ -95,6 +98,9 @@ impl Job for BackupVerificationJob {
         crate::metrics::backup_verification_duration_ms()
             .record(started.elapsed().as_secs_f64() * 1000.0, &[]);
 
+        // A non-None `failure` means the job must not succeed — return `Err`
+        // so the scheduler records this run as failed and operators are alerted
+        // through the job's error channel rather than seeing a silent success.
         if let Some(err) = failure {
             return Err(err);
         }
