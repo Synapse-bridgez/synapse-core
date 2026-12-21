@@ -15,6 +15,12 @@
 
 use crate::db::backfill_queries::BackfillSourceRow;
 use crate::db::models::{SwapOrder, SwapQuote};
+// OracleQuote is re-exported here so callers that extend the backfill runner
+// with live pricing (e.g. attaching a price at the time of the backfill pass)
+// can import both the mapping helpers and the oracle quote type from the same
+// module path without an extra `use crate::swap::oracle` import.
+#[allow(unused_imports)]
+use crate::swap::oracle::OracleQuote;
 use crate::validation::schemas::validate_amount;
 use chrono::{Duration, Utc};
 use sqlx::types::BigDecimal;
