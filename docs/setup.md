@@ -84,7 +84,7 @@ cd synapse-core
 Copy the example env file and customize:
 
 ```bash
-cp .env.example .env
+cp .env.development .env
 ```
 
 | Variable              | Required | Default | Description                          |
@@ -113,7 +113,7 @@ primary/replica database setup. In addition to the standard variables, it docume
 optional `DATABASE_REPLICA_URL` (read-only replica) and includes commented examples for
 AWS RDS Multi-AZ, Google Cloud SQL, and self-hosted streaming replication.
 
-Use it instead of `.env.example` when you want read-replica routing:
+Use it instead of `.env.development` when you want read-replica routing:
 
 ```bash
 # Local development: copy it as your env file
@@ -337,7 +337,7 @@ docker run -p 3000:3000 \
 ```
 synapse-core/
 ├── Cargo.toml               # Dependencies and workspace config
-├── .env.example              # Example environment variables
+├── .env.development          # Development environment template
 ├── docker-compose.yml        # Full-stack Docker setup
 ├── dockerfile                # Multi-stage Rust build
 ├── migrations/
