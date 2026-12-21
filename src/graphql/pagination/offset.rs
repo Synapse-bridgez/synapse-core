@@ -7,21 +7,40 @@ pub fn sort_key_mismatch_error(expected: &str, actual: &str) -> String {
     format!("cursor sort key mismatch: expected '{expected}', got '{actual}'")
 }
 
-/// Offset-based pagination parameters
+/// Offset-based pagination parameters for a single page request.
+///
+/// Items are selected by skipping `offset` rows and then returning up to
+/// `limit` rows. Both values are clamped at construction time:
+///
+/// - `offset` is clamped to `>= 0`.
+/// - `limit` is clamped to the range `1..=`[`MAX_PAGE_SIZE`].
+///
+/// The maximum page size is enforced by [`MAX_PAGE_SIZE`]. Callers that request
+/// more items than this limit receive exactly [`MAX_PAGE_SIZE`] items.
 #[derive(Debug, Clone)]
 pub struct OffsetPagination {
-    /// Number of items to skip
+    /// Zero-based index of the first item to return.
+    ///
+    /// Always `>= 0`; negative values supplied to [`new`](OffsetPagination::new)
+    /// are clamped to `0`.
     pub offset: i64,
-    /// Maximum number of items to return
+    /// Maximum number of items to return for this page.
+    ///
+    /// Always in the range `1..=`[`MAX_PAGE_SIZE`]. Values outside this range
+    /// supplied to [`new`](OffsetPagination::new) are clamped to the nearest
+    /// bound.
     pub limit: i64,
 }
 
 impl OffsetPagination {
-    /// Creates a new offset pagination with validation
+    /// Creates offset pagination from optional parameters.
     ///
-    /// # Arguments
-    /// * `offset` - Number of items to skip (will be clamped to >= 0)
-    /// * `limit` - Maximum items to return (will be clamped to 1..MAX_PAGE_SIZE)
+    /// Both values are clamped:
+    /// - `offset` defaults to `0` when `None` and is then clamped to `>= 0`.
+    /// - `limit` defaults to [`DEFAULT_PAGE_SIZE`] when `None` and is then
+    ///   clamped to `1..=`[`MAX_PAGE_SIZE`].
+    ///
+    /// This constructor never fails; out-of-range values are silently adjusted.
     pub fn new(offset: Option<i64>, limit: Option<i64>) -> Self {
         let offset = offset.unwrap_or(0).max(0);
         let limit = limit.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE);
@@ -37,40 +56,45 @@ impl OffsetPagination {
         Self::new(Some(decoded_offset), limit)
     }
 
-    /// Returns the SQL OFFSET value
+    /// Returns the SQL `OFFSET` value for this page.
     pub fn sql_offset(&self) -> i64 {
         self.offset
     }
 
-    /// Returns the SQL LIMIT value
+    /// Returns the SQL `LIMIT` value for this page.
+    ///
+    /// Always `<= `[`MAX_PAGE_SIZE`].
     pub fn sql_limit(&self) -> i64 {
         self.limit
     }
 
-    /// Calculates the next page's offset
+    /// Returns the `offset` for the next page.
     pub fn next_offset(&self) -> i64 {
         self.offset + self.limit
     }
 
-    /// Calculates the previous page's offset
+    /// Returns the `offset` for the previous page, clamped to `0`.
     pub fn prev_offset(&self) -> i64 {
         (self.offset - self.limit).max(0)
     }
 
-    /// Checks if there might be a next page (requires total count)
+    /// Returns `true` when there may be a next page.
+    ///
+    /// Requires `total_count` from the database — without it this check cannot
+    /// be performed. Returns `true` when `offset + limit < total_count`.
     pub fn has_next_page(&self, total_count: i64) -> bool {
         self.offset + self.limit < total_count
     }
 
-    /// Checks if there is a previous page
+    /// Returns `true` when the current page is not the first page.
     pub fn has_prev_page(&self) -> bool {
         self.offset > 0
     }
 
     /// Builds a human-readable, screen-reader friendly description of a page.
     ///
-    /// `item_count` is the number of items in the current page and
-    /// `total_count` is the total number of items when known.
+    /// `item_count` is the number of items on the current page.
+    /// `total_count` is the total number of matching items when known.
     pub fn describe_page(&self, item_count: usize, total_count: Option<i64>) -> String {
         if item_count == 0 {
             return match total_count {

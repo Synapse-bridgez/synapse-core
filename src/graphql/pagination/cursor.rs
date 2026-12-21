@@ -9,25 +9,59 @@ const INVALID_CURSOR_ERROR: &str = "Invalid cursor format";
 /// Marker used to encode a `NULL` sort key inside a cursor.
 const NULL_CURSOR_MARKER: &str = "__NULL__";
 
-/// Cursor-based pagination parameters
+/// Cursor-based pagination parameters for a single page request.
+///
+/// A cursor is an opaque, base64-encoded string that encodes the position of
+/// the last item on the previous page. Cursors are forward-only by default
+/// (`first` + `after`) but also support backward paging (`last` + `before`).
+///
+/// # Page size
+///
+/// The effective page size is `first` or `last`, clamped to
+/// [`MAX_PAGE_SIZE`](crate::graphql::pagination::MAX_PAGE_SIZE). Values that
+/// exceed the maximum are silently reduced to that maximum rather than
+/// returning an error, so callers that ask for "everything" degrade gracefully.
+/// When neither is provided the default is
+/// [`DEFAULT_PAGE_SIZE`](crate::graphql::pagination::DEFAULT_PAGE_SIZE).
 #[derive(Debug, Clone)]
 pub struct CursorPagination {
-    /// Cursor to start after (base64 encoded)
+    /// Raw base64-encoded cursor marking the end of the previous page.
+    /// Supply `after` together with `first` to page forward.
     pub after: Option<String>,
-    /// Cursor to start before (base64 encoded)
+    /// Raw base64-encoded cursor marking the start of the next page.
+    /// Supply `before` together with `last` to page backward.
     pub before: Option<String>,
-    /// Maximum number of items to return
+    /// Maximum number of items to return when paging forward.
+    /// Clamped to [`MAX_PAGE_SIZE`](crate::graphql::pagination::MAX_PAGE_SIZE);
+    /// mutually exclusive with `last`.
     pub first: Option<i64>,
-    /// Maximum number of items to return (backwards)
+    /// Maximum number of items to return when paging backward.
+    /// Clamped to [`MAX_PAGE_SIZE`](crate::graphql::pagination::MAX_PAGE_SIZE);
+    /// mutually exclusive with `first`.
     pub last: Option<i64>,
-    /// Decoded value of `after`, computed once at construction time
+    /// Decoded payload of `after`, computed once at construction time.
+    ///
+    /// Callers should use this pre-decoded value instead of calling
+    /// [`decode_cursor`](Self::decode_cursor) again on `after`.
     pub decoded_after: Option<String>,
-    /// Decoded value of `before`, computed once at construction time
+    /// Decoded payload of `before`, computed once at construction time.
+    ///
+    /// Callers should use this pre-decoded value instead of calling
+    /// [`decode_cursor`](Self::decode_cursor) again on `before`.
     pub decoded_before: Option<String>,
 }
 
 impl CursorPagination {
-    /// Creates a new cursor pagination with validation
+    /// Creates a new cursor pagination with validation.
+    ///
+    /// Equivalent to [`new_with_sort`](Self::new_with_sort) with no sort-key
+    /// expectation — any cursor is accepted regardless of the ordering it was
+    /// minted for.
+    ///
+    /// Returns an error when:
+    /// - Both `first` and `last` are set (ambiguous direction).
+    /// - `first` or `last` is negative.
+    /// - Any supplied cursor is not valid base64.
     pub fn new(
         after: Option<String>,
         before: Option<String>,
@@ -42,6 +76,12 @@ impl CursorPagination {
     ///
     /// Legacy cursors without a sort key are accepted (missing sort key is treated
     /// as "unspecified") so existing clients do not break on deploy.
+    ///
+    /// Returns an error when:
+    /// - Both `first` and `last` are set.
+    /// - `first` or `last` is negative.
+    /// - Any supplied cursor is not valid base64.
+    /// - A cursor embeds a sort key that does not match `expected_sort`.
     pub fn new_with_sort(
         after: Option<String>,
         before: Option<String>,
@@ -89,7 +129,9 @@ impl CursorPagination {
         })
     }
 
-    /// Validates cursor format (must be valid base64)
+    /// Validates cursor format (must be valid base64).
+    ///
+    /// Returns [`INVALID_CURSOR_ERROR`] when the string cannot be decoded.
     fn validate_cursor(cursor: &str) -> Result<(), String> {
         STANDARD
             .decode(cursor)
@@ -97,7 +139,11 @@ impl CursorPagination {
         Ok(())
     }
 
-    /// Encodes a value as a cursor
+    /// Encodes a value as an opaque base64 cursor without an embedded sort key.
+    ///
+    /// Use [`encode_cursor_with_sort`](Self::encode_cursor_with_sort) when the
+    /// result set is ordered by a specific column so that re-using a cursor with
+    /// a different ordering can be detected and rejected at decode time.
     pub fn encode_cursor(value: &str) -> String {
         Self::encode_cursor_with_sort(value, None)
     }
@@ -191,6 +237,9 @@ impl CursorPagination {
     }
 
     /// Encodes a tenant-scoped cursor that also carries the sort key it was minted for.
+    ///
+    /// The resulting cursor is validated against both the tenant and the sort key
+    /// on decode via [`decode_tenant_cursor_with_sort`](Self::decode_tenant_cursor_with_sort).
     pub fn encode_tenant_cursor_with_sort(
         tenant_id: &str,
         value: &str,
@@ -205,7 +254,11 @@ impl CursorPagination {
         }
     }
 
-    /// Decodes a cursor to its original value
+    /// Decodes a cursor to its original value.
+    ///
+    /// This is the inverse of [`encode_cursor`](Self::encode_cursor). Use
+    /// [`decode_cursor_with_sort`](Self::decode_cursor_with_sort) when the sort
+    /// key needs to be validated.
     pub fn decode_cursor(cursor: &str) -> Result<String, String> {
         Ok(Self::decode_cursor_with_sort(cursor, None)?.0)
     }
@@ -296,7 +349,11 @@ impl CursorPagination {
         Ok(value.to_string())
     }
 
-    /// Gets the effective page size
+    /// Returns the effective page size, clamped to [`MAX_PAGE_SIZE`].
+    ///
+    /// Uses `first`, then `last`, then [`DEFAULT_PAGE_SIZE`] as the input value,
+    /// and clamps the result to [`MAX_PAGE_SIZE`] so callers that request more
+    /// than the maximum receive exactly [`MAX_PAGE_SIZE`] items.
     pub fn page_size(&self) -> i64 {
         self.first
             .or(self.last)
@@ -304,12 +361,15 @@ impl CursorPagination {
             .min(MAX_PAGE_SIZE)
     }
 
-    /// Checks if pagination is forward (using 'after')
+    /// Returns `true` when the request is paging forward.
+    ///
+    /// A request is forward when `first` is set, or when neither `first` nor
+    /// `last` is set but `after` is supplied.
     pub fn is_forward(&self) -> bool {
         self.first.is_some() || (self.last.is_none() && self.after.is_some())
     }
 
-    /// Checks if pagination is backward (using 'before')
+    /// Returns `true` when the request is paging backward (`last` is set).
     pub fn is_backward(&self) -> bool {
         self.last.is_some()
     }

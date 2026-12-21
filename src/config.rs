@@ -86,6 +86,45 @@ fn set_default(key: &str, value: &str) {
     }
 }
 
+/// Accepted tracing log level values.
+///
+/// These are the levels the tracing subscriber in `src/main.rs` recognises via
+/// `RUST_LOG`. Any other value is rejected at startup so misconfigured
+/// deployments fail loudly rather than silently falling back to a default.
+const VALID_LOG_LEVELS: &[&str] = &["trace", "debug", "info", "warn", "error"];
+
+/// A validated log level string.
+///
+/// Wraps the raw level name after `parse_log_level_value` has confirmed it is
+/// one of the values accepted by the tracing subscriber.
+#[derive(Debug, Clone)]
+pub struct LogLevel(pub String);
+
+impl LogLevel {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Parses and validates the `LOG_LEVEL` environment variable.
+///
+/// Returns an error naming the key and listing all accepted values when the
+/// provided string is not in `VALID_LOG_LEVELS`. Returns `None` when the
+/// variable is unset (the caller should use the profile-defaulted `RUST_LOG`
+/// value instead).
+pub(crate) fn parse_log_level_value(raw: &str) -> anyhow::Result<LogLevel> {
+    let normalised = raw.trim().to_ascii_lowercase();
+    if VALID_LOG_LEVELS.contains(&normalised.as_str()) {
+        Ok(LogLevel(normalised))
+    } else {
+        anyhow::bail!(
+            "invalid config LOG_LEVEL={}: must be one of {}",
+            redact_value("LOG_LEVEL", raw.trim()),
+            VALID_LOG_LEVELS.join(", ")
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum AllowedIps {
     Any,
@@ -161,6 +200,10 @@ pub struct Config {
     pub whitelist_rate_limit: u32,
     pub whitelisted_ips: String,
     pub log_format: LogFormat,
+    /// Validated log level from `LOG_LEVEL`. When set, this overrides the
+    /// profile-defaulted `RUST_LOG` and is validated at startup — an unknown
+    /// value is a startup error rather than a silent fallback to info.
+    pub log_level: Option<LogLevel>,
     pub allowed_ips: AllowedIps,
     /// Number of trusted reverse proxies / load balancers in front of this
     /// deployment. Used by `IpFilterLayer` to index into a possibly-spoofed
@@ -230,6 +273,14 @@ impl Config {
         let log_format =
             parse_log_format(&env::var("LOG_FORMAT").unwrap_or_else(|_| "text".to_string()))?;
 
+        // Validate LOG_LEVEL when set; fail startup on an unknown value rather
+        // than silently falling back to info. When unset the profile default
+        // in RUST_LOG (set above by apply_profile_defaults) is used unchanged.
+        let log_level = env::var("LOG_LEVEL")
+            .ok()
+            .map(|raw| parse_log_level_value(&raw))
+            .transpose()?;
+
         // Validate URL-shaped config early so a misconfigured deployment fails
         // with the offending key named rather than a generic parse error.
         if let Ok(redis_url) = env::var("REDIS_URL") {
@@ -297,6 +348,7 @@ impl Config {
             whitelist_rate_limit: parse_env("WHITELIST_RATE_LIMIT", "1000")?,
             whitelisted_ips: env::var("WHITELISTED_IPS").unwrap_or_default(),
             log_format,
+            log_level,
             allowed_ips,
             // Default of 1 assumes a single trusted proxy/load balancer in front of
             // the app (the common case for this deployment shape). A deployment with
@@ -554,6 +606,10 @@ mod database_url_tests {
         let err = parse_log_format("xml").unwrap_err().to_string();
         assert!(err.contains("LOG_FORMAT"), "got: {err}");
 
+        let err = parse_log_level_value("verbose").unwrap_err().to_string();
+        assert!(err.contains("LOG_LEVEL"), "got: {err}");
+        assert!(err.contains("trace"), "valid levels missing from error: {err}");
+
         let err = parse_replay_window(Some("abc")).unwrap_err().to_string();
         assert!(err.contains("WEBHOOK_REPLAY_WINDOW_SECS"), "got: {err}");
 
@@ -602,5 +658,44 @@ mod allowed_ips_tests {
     #[test]
     fn accepts_wildcard() {
         assert!(matches!(parse_allowed_ips("*").unwrap(), AllowedIps::Any));
+    }
+}
+
+#[cfg(test)]
+mod log_level_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_all_valid_levels() {
+        for level in VALID_LOG_LEVELS {
+            assert!(
+                parse_log_level_value(level).is_ok(),
+                "expected '{level}' to be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_mixed_case() {
+        assert!(parse_log_level_value("INFO").is_ok());
+        assert!(parse_log_level_value("Debug").is_ok());
+        assert!(parse_log_level_value("WARN").is_ok());
+    }
+
+    #[test]
+    fn rejects_unknown_level_and_names_key() {
+        let err = parse_log_level_value("verbose").unwrap_err().to_string();
+        assert!(err.contains("LOG_LEVEL"), "key missing: {err}");
+        assert!(err.contains("verbose"), "rejected value missing: {err}");
+        // All valid levels must be listed in the error.
+        for level in VALID_LOG_LEVELS {
+            assert!(err.contains(level), "valid level '{level}' missing from error: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_empty_string() {
+        assert!(parse_log_level_value("").is_err());
+        assert!(parse_log_level_value("  ").is_err());
     }
 }
