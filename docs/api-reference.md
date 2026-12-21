@@ -575,6 +575,8 @@ Response `200`:
 }
 ```
 
+Partial failure still returns `200`. Each ID is checked independently: a missing transaction is reported as `transaction not found`, and an illegal status transition is reported as `Cannot transition from '<from>' to '<to>'`. Valid IDs are updated; failed IDs appear in `errors` as `{ "transaction_id": "<uuid>", "error": "<message>" }`. `failed` equals the length of `errors`. An empty `transaction_ids` list, more than 500 IDs, or a `status` outside `pending`/`processing`/`completed`/`failed` returns `400` and updates nothing.
+
 ---
 
 ### `POST /admin/drain`
