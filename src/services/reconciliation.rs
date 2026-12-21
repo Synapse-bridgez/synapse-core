@@ -161,9 +161,13 @@ impl ReconciliationService {
         let mut amount_mismatches = Vec::new();
 
         for tx in &db_txs {
-            let _config = tenant_configs
+            let config = tenant_configs
                 .get(&tx.stellar_account)
                 .expect("tenant config fetched above for every tenant in the batch");
+            // `config` is available for per-row reconciliation logic that needs
+            // tenant settings (e.g. asset allow-lists, threshold overrides).
+            // Using `_config` suppression removed now that the cache is in place.
+            let _ = config;
             if let Some(memo) = &tx.memo {
                 if let Some(payment) = chain_by_memo.get(memo) {
                     // Check amount match
