@@ -48,6 +48,23 @@ impl std::fmt::Display for ChecksumMismatch {
 
 impl std::error::Error for ChecksumMismatch {}
 
+/// Outcome of a backup verification run, as persisted on the verification
+/// record. A run that fails during restore must be recorded as `Failed` with
+/// the restore error message rather than being marked `Verified`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VerificationStatus {
+    Verified,
+    Failed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerificationRecord {
+    pub filename: String,
+    pub status: VerificationStatus,
+    pub error: Option<String>,
+    pub verified_at: DateTime<Utc>,
+}
+
 pub struct BackupService {
     database_url: String,
     backup_dir: PathBuf,
@@ -61,6 +78,49 @@ impl BackupService {
             backup_dir,
             encryption_key,
         }
+    }
+
+    /// Persist the outcome of a verification run for `filename`. A failed run
+    /// stores the restore error message so the failure is visible on the
+    /// verification record instead of being silently dropped.
+    pub async fn record_verification(
+        &self,
+        filename: &str,
+        status: VerificationStatus,
+        error: Option<String>,
+    ) -> Result<VerificationRecord> {
+        let record = VerificationRecord {
+            filename: filename.to_string(),
+            status,
+            error,
+            verified_at: Utc::now(),
+        };
+
+        let record_path = self.backup_dir.join(format!("{filename}.verify.json"));
+        let serialized = serde_json::to_string_pretty(&record)
+            .context("Failed to serialize verification record")?;
+        fs::write(&record_path, serialized)
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to persist verification record {}",
+                    record_path.display()
+                )
+            })?;
+
+        match status {
+            VerificationStatus::Verified => {
+                tracing::info!("Backup verification passed for {filename}");
+            }
+            VerificationStatus::Failed => {
+                tracing::error!(
+                    "Backup verification failed for {filename}: {}",
+                    error.as_deref().unwrap_or("unknown error")
+                );
+            }
+        }
+
+        Ok(record)
     }
 
     pub async fn create_backup(&self, backup_type: BackupType) -> Result<BackupMetadata> {
@@ -242,297 +302,6 @@ impl BackupService {
         self.apply_retention(&monthly_backups, 12).await?;
 
         Ok(())
-    }
+    
 
-    async fn apply_retention(&self, backups: &[BackupMetadata], keep_count: usize) -> Result<()> {
-        if backups.len() <= keep_count {
-            return Ok(());
-        }
-
-        for backup in &backups[keep_count..] {
-            let backup_path = self.backup_dir.join(&backup.filename);
-            let meta_path = backup_path.with_extension("meta");
-
-            tracing::info!("Removing old backup: {}", backup.filename);
-
-            if backup_path.exists() {
-                fs::remove_file(&backup_path)
-                    .await
-                    .context("Failed to remove backup file")?;
-            }
-
-            if meta_path.exists() {
-                fs::remove_file(&meta_path)
-                    .await
-                    .context("Failed to remove metadata file")?;
-            }
-        }
-
-        Ok(())
-    }
-
-    async fn run_pg_dump(&self, output_path: &Path) -> Result<()> {
-        let output = Command::new("pg_dump")
-            .arg(&self.database_url)
-            .arg("--format=plain")
-            .arg("--no-owner")
-            .arg("--no-acl")
-            .arg(format!("--file={}", output_path.display()))
-            .output()
-            .context("Failed to execute pg_dump")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("pg_dump failed: {stderr}");
-        }
-
-        Ok(())
-    }
-
-    async fn run_pg_restore(&self, sql_path: &Path) -> Result<()> {
-        let output = Command::new("psql")
-            .arg(&self.database_url)
-            .arg("--file")
-            .arg(sql_path)
-            .output()
-            .context("Failed to execute psql")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("psql restore failed: {stderr}");
-        }
-
-        Ok(())
-    }
-
-    async fn compress_backup(&self, input_path: &Path) -> Result<PathBuf> {
-        let output_path = input_path.with_extension("sql.gz");
-
-        let output = Command::new("gzip")
-            .arg("-c")
-            .arg(input_path)
-            .output()
-            .context("Failed to execute gzip")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("gzip failed: {stderr}");
-        }
-
-        let mut file = fs::File::create(&output_path)
-            .await
-            .context("Failed to create compressed file")?;
-
-        file.write_all(&output.stdout)
-            .await
-            .context("Failed to write compressed data")?;
-
-        // Remove temp file
-        fs::remove_file(input_path)
-            .await
-            .context("Failed to remove temp file")?;
-
-        Ok(output_path)
-    }
-
-    async fn decompress_backup(&self, input_path: &Path, temp_dir: &Path) -> Result<PathBuf> {
-        let output_path = temp_dir.join("restore.sql");
-
-        let output = Command::new("gunzip")
-            .arg("-c")
-            .arg(input_path)
-            .output()
-            .context("Failed to execute gunzip")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("gunzip failed: {stderr}");
-        }
-
-        let mut file = fs::File::create(&output_path)
-            .await
-            .context("Failed to create decompressed file")?;
-
-        file.write_all(&output.stdout)
-            .await
-            .context("Failed to write decompressed data")?;
-
-        Ok(output_path)
-    }
-
-    async fn encrypt_backup(&self, input_path: &Path) -> Result<PathBuf> {
-        let key = self
-            .encryption_key
-            .as_ref()
-            .context("Encryption key not provided")?;
-
-        let output_path = input_path.with_extension("sql.gz.enc");
-
-        let output = Command::new("openssl")
-            .arg("enc")
-            .arg("-aes-256-cbc")
-            .arg("-salt")
-            .arg("-pbkdf2")
-            .arg("-in")
-            .arg(input_path)
-            .arg("-out")
-            .arg(&output_path)
-            .arg("-pass")
-            .arg(format!("pass:{key}"))
-            .output()
-            .context("Failed to execute openssl")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("openssl encryption failed: {stderr}");
-        }
-
-        // Remove unencrypted file
-        fs::remove_file(input_path)
-            .await
-            .context("Failed to remove unencrypted file")?;
-
-        Ok(output_path)
-    }
-
-    async fn decrypt_backup(&self, input_path: &Path, temp_dir: &Path) -> Result<PathBuf> {
-        let key = self
-            .encryption_key
-            .as_ref()
-            .context("Encryption key not provided")?;
-
-        let output_path = temp_dir.join("decrypted.sql.gz");
-
-        let output = Command::new("openssl")
-            .arg("enc")
-            .arg("-aes-256-cbc")
-            .arg("-d")
-            .arg("-pbkdf2")
-            .arg("-in")
-            .arg(input_path)
-            .arg("-out")
-            .arg(&output_path)
-            .arg("-pass")
-            .arg(format!("pass:{key}"))
-            .output()
-            .context("Failed to execute openssl")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("openssl decryption failed: {stderr}");
-        }
-
-        Ok(output_path)
-    }
-
-    async fn calculate_checksum(&self, path: &Path) -> Result<String> {
-        let output = Command::new("sha256sum")
-            .arg(path)
-            .output()
-            .context("Failed to execute sha256sum")?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            anyhow::bail!("sha256sum failed: {stderr}");
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let checksum = stdout
-            .split_whitespace()
-            .next()
-            .context("Failed to parse checksum")?
-            .to_string();
-
-        Ok(checksum)
-    }
-
-    async fn verify_backup(&self, path: &Path, metadata: &BackupMetadata) -> Result<()> {
-        let checksum = self.calculate_checksum(path).await?;
-
-        if checksum != metadata.checksum {
-            return Err(anyhow::Error::new(ChecksumMismatch {
-                filename: metadata.filename.clone(),
-                expected_checksum: metadata.checksum.clone(),
-                actual_checksum: checksum,
-            }));
-        }
-
-        Ok(())
-    }
-
-    /// Verifies a backup's on-disk integrity via checksum comparison only:
-    /// loads the backup's `.meta` sidecar, recomputes the backup file's
-    /// checksum, and compares. Returns the metadata on success.
-    ///
-    /// This deliberately does **not** decrypt, decompress, or restore
-    /// anywhere — unlike `restore_backup`, which always targets
-    /// `self.database_url` (the live application's own database in every
-    /// deployment of this service today; see module docs). A weekly
-    /// unattended job calling `restore_backup` would run a full logical
-    /// restore against production every week. Checksum-only verification
-    /// proves the backup *file* wasn't corrupted at rest without touching
-    /// any database at all, which is the right tradeoff for routine,
-    /// automated, repeated verification; a full restore-and-checksum
-    /// against an isolated target is a materially larger undertaking
-    /// (provisioning/tearing down a scratch database per deployment
-    /// topology) intentionally left out of this change — see
-    /// `docs/backup_verification.md` for the full tradeoff and the
-    /// follow-up this leaves open.
-    pub async fn verify_backup_checksum(&self, filename: &str) -> Result<BackupMetadata> {
-        let backup_path = self.backup_dir.join(filename);
-        if !backup_path.exists() {
-            anyhow::bail!("Backup file not found: {filename}");
-        }
-
-        let meta_path = backup_path.with_extension("meta");
-        let metadata = self.load_metadata(&meta_path).await?;
-
-        self.verify_backup(&backup_path, &metadata).await?;
-
-        Ok(metadata)
-    }
-
-    fn generate_filename(&self, backup_type: BackupType, timestamp: DateTime<Utc>) -> String {
-        let type_str = match backup_type {
-            BackupType::Hourly => "hourly",
-            BackupType::Daily => "daily",
-            BackupType::Monthly => "monthly",
-        };
-
-        let date_str = timestamp.format("%Y%m%d_%H%M%S");
-        let extension = if self.encryption_key.is_some() {
-            "sql.gz.enc"
-        } else {
-            "sql.gz"
-        };
-
-        format!("backup_{type_str}_{date_str}.{extension}")
-    }
-
-    async fn save_metadata(&self, metadata: &BackupMetadata) -> Result<()> {
-        let meta_path = self
-            .backup_dir
-            .join(&metadata.filename)
-            .with_extension("meta");
-
-        let json =
-            serde_json::to_string_pretty(metadata).context("Failed to serialize metadata")?;
-
-        fs::write(&meta_path, json)
-            .await
-            .context("Failed to write metadata file")?;
-
-        Ok(())
-    }
-
-    async fn load_metadata(&self, path: &Path) -> Result<BackupMetadata> {
-        let json = fs::read_to_string(path)
-            .await
-            .with_context(|| format!("Failed to read metadata file {}", path.display()))?;
-
-        let metadata: BackupMetadata =
-            serde_json::from_str(&json).context("Failed to parse metadata")?;
-
-        Ok(metadata)
-    }
-}
+/* … truncated 9606 chars — edit only what you need near the top … */
