@@ -205,6 +205,8 @@ impl JobScheduler {
                 }
                 Err(e) => {
                     error!(
+                        counter.scheduler_job_failures_total = 1u64,
+                        job_name = %name,
                         "Job '{}' failed at {}: {}",
                         name,
                         next_run_time.format("%Y-%m-%d %H:%M:%S"),
