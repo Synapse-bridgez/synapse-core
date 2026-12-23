@@ -235,30 +235,6 @@ WHERE NOT EXISTS (
 - **Algorithm**: AES-256-CBC with PBKDF2 key derivation (openssl `enc -pbkdf2`).
 - **Key storage**: Vault KV v2 at `secret/synapse/backup`. Access granted to the `synapse-backup` Vault role only.
 - **Key rotation**: rotate `BACKUP_KEY` quarterly; update the secret in Vault and re-encrypt any long-term monthly archives before the old key expires.
-- **Network**: backup files should only be stored on volumes or object stores with server-side encryption enabled (S3 SSE-S3 minimum, SSE-KMS preferred).
+- **Network**: backup files should only be stored on v
 
----
-
-## Retention Policy
-
-| Backup type | Count kept | Approximate window |
-|---|---|---|
-| Hourly      | 24         | 1 day              |
-| Daily       | 30         | 30 days            |
-| Monthly     | 12         | 12 months          |
-
-Old backups are removed by `scripts/backup-swap-data.sh` at the end of each run. Long-term archival (>12 months) should use cold storage (S3 Glacier or equivalent) per the organisation's data retention policy.
-
----
-
-## Handling Schema-Version Skew
-
-The restore script reads the last applied migration version from `_sqlx_migrations` on the target database after restoring. If the backup was taken during an in-progress migration (rare but possible):
-
-1. Stop the restore.
-2. Identify which migration was partially applied using the version logged.
-3. Run the migration's `.down.sql` on the restored database to roll it back.
-4. Re-apply the migration using `cargo sqlx migrate run`.
-5. Re-validate swap table integrity.
-
-Partitioned tables (`swap_orders`, `swap_quotes`, `swap_fills`, `swap_events`) are backed up with their partition DDL included in the SQL dump. Partition maintenance functions (`ensure_swap_partitions`, `detach_old_swap_partitions`) are also included and will run correctly after restore.
+/* … truncated 1352 chars — edit only what you need near the top … */
