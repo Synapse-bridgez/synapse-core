@@ -31,6 +31,11 @@ from the repository root:
 ./scripts/check-unreachable-modules.sh
 ```
 
+When the check fails, it prints the offending module paths followed by a hint
+pointing back at this file (`docs/known-unreachable-modules.md`) and the
+command to re-run the check. Use that hint to decide whether each reported
+module should be wired up, deleted, or added to the table above.
+
 What the script does:
 
 - **Structural check (fails CI).** It walks `src/*.rs` and fails on any file
