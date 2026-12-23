@@ -161,8 +161,14 @@ impl PaginationHelper {
     }
 
     /// Get the OFFSET for database queries.
+    ///
+    /// Uses `u64` arithmetic to avoid 32-bit overflow on large page numbers
+    /// (fixes issue #1846: `u32 * u32` wraps and returns the first page).
+    /// The result is clamped to `u32::MAX` as a defensive upper bound; in
+    /// practice any such offset will return an empty result set.
     pub fn offset(&self) -> u32 {
-        (self.page - 1) * self.page_size
+        let offset = (self.page as u64 - 1) * self.page_size as u64;
+        offset.min(u32::MAX as u64) as u32
     }
 
     /// Get the LIMIT for database queries.
