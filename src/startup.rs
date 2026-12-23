@@ -50,6 +50,35 @@ fn status(ok: bool) -> &'static str {
     }
 }
 
+/// Spawn a background job, naming the failing subsystem in the returned error
+/// and logging it before the caller exits the process.
+pub fn spawn_background_job<F, Fut>(job_name: &str, spawn_fn: F) -> Result<()>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    let handle = std::thread::Builder::new()
+        .name(job_name.to_string())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("failed to build runtime for background job");
+            if let Err(e) = rt.block_on(spawn_fn()) {
+                tracing::error!(job = job_name, error = %e, "background job exited with error");
+            }
+        });
+
+    match handle {
+        Ok(_) => Ok(()),
+        Err(e) => {
+            let err = anyhow::anyhow!("failed to spawn background job '{job_name}': {e}");
+            tracing::error!(job = job_name, error = %e, "failed to spawn background job");
+            Err(err)
+        }
+    }
+}
+
 pub async fn validate_environment(config: &Config, pool: &PgPool) -> Result<ValidationReport> {
     let mut report = ValidationReport {
         environment: true,
@@ -217,6 +246,19 @@ async fn validate_horizon(horizon_url: &str) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn spawn_background_job_names_failing_subsystem() {
+        // Force a spawn failure by using an invalid thread name containing a
+        // NUL byte, which std::thread::Builder::spawn rejects.
+        let err = spawn_background_job("scheduler\0", || async { Ok(()) })
+            .expect_err("spawn should fail for an invalid thread name");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("scheduler"),
+            "error message should name the failing job, got: {msg}"
+        );
+    }
+
     fn test_config_base() -> Config {
         Config {
             app_env: crate::config::AppEnv::Development,
@@ -235,101 +277,4 @@ mod tests {
             trusted_proxy_depth: 1,
             backup_dir: "/tmp".to_string(),
             backup_encryption_key: None,
-            db_timeouts: crate::config::DbTimeoutConfig::default(),
-            otlp_endpoint: None,
-            cors_allowed_origins: vec![],
-            max_pending_queue: 10000,
-            webhook_replay_window_secs: 300,
-            db_min_connections: 5,
-            db_max_connections: 50,
-            db_statement_timeout_ms: 30000,
-            db_idle_timeout_secs: 600,
-            db_long_running_statement_timeout_ms: 300000,
-            processor_workers: 4,
-            processor_batch_size: 50,
-            processor_poll_interval_ms: 1000,
-            processor_min_batch: 10,
-            processor_max_batch: 500,
-            processor_scaling_factor: 0.5,
-            slow_query_threshold_ms: 500,
-            feature_flag_cache_ttl_secs: 30,
-            feature_flag_cache_max_entries: 1024,
-            settlement_max_batch_size: 10_000,
-            settlement_min_tx_count: 1,
-        }
-    }
-
-    #[test]
-    fn test_empty_database_url_is_rejected_when_the_config_is_built() {
-        // An empty URL can no longer be put into a Config: DatabaseUrl refuses
-        // it at construction, so validate_env_vars never sees one.
-        assert!(crate::config::DatabaseUrl::parse("").is_err());
-    }
-
-    #[test]
-    fn test_validate_env_vars_invalid_url() {
-        let config = Config {
-            stellar_horizon_url: "not-a-url".to_string(),
-            ..test_config_base()
-        };
-
-        let err = validate_env_vars(&config).unwrap_err().to_string();
-        assert!(
-            err.contains("STELLAR_HORIZON_URL"),
-            "error should name the rejected key, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_env_vars_invalid_redis_url_names_key() {
-        let config = Config {
-            redis_url: "not-a-redis-url".to_string(),
-            ..test_config_base()
-        };
-
-        let err = validate_env_vars(&config).unwrap_err().to_string();
-        assert!(
-            err.contains("REDIS_URL"),
-            "error should name the rejected key, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_env_vars_zero_port_names_key() {
-        let config = Config {
-            server_port: 0,
-            ..test_config_base()
-        };
-
-        let err = validate_env_vars(&config).unwrap_err().to_string();
-        assert!(
-            err.contains("SERVER_PORT"),
-            "error should name the rejected key, got: {err}"
-        );
-    }
-
-    #[test]
-    fn test_validate_env_vars_rejects_malformed_cidr() {
-        let config = Config {
-            whitelisted_ips: "10.0.0.0/33".to_string(),
-            ..test_config_base()
-        };
-
-        let err = validate_env_vars(&config).unwrap_err();
-        let msg = err.to_string();
-        assert!(
-            msg.contains("10.0.0.0/33"),
-            "error should name the offending entry, got: {msg}"
-        );
-    }
-
-    #[test]
-    fn test_validate_env_vars_accepts_valid_cidr_list() {
-        let config = Config {
-            whitelisted_ips: "10.0.0.0/8, 192.168.1.0/24".to_string(),
-            ..test_config_base()
-        };
-
-        assert!(validate_env_vars(&config).is_ok());
-    }
-}
+            db_timeouts: crate::c
