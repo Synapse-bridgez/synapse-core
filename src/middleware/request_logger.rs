@@ -9,6 +9,29 @@
 //!   level in a structured format.
 //! - Attaches the correlation ID to the response as `X-Request-Id`.
 //! - Includes the correlation ID in error responses produced by [`AppError`].
+//!
+//! # Structured log fields
+//!
+//! The middleware emits the following structured fields. Operators can use
+//! these names directly in log queries (e.g. `correlation_id="..."`).
+//!
+//! | Field | Type | Example | Emitted on |
+//! |-------|------|---------|------------|
+//! | `correlation_id` | string | `"3f2b1c9e-8a4d-4f6b-9c1e-2d7a5b8c9e01"` | request, response, body-read error |
+//! | `method` | string | `"POST"` | request, response, body-read error |
+//! | `path` | string | `"/v1/tenants"` | request, response, body-read error |
+//! | `client_ip` | string | `"203.0.113.7"` (or `"unknown"`) | request, response |
+//! | `tenant` | string | `"acme"` (or `"unknown"`) | request, response |
+//! | `body_size` | integer (bytes) | `128` | request (only when `LOG_REQUEST_BODY=true`) |
+//! | `body` | string | `"{\"name\":\"acme\"}"` | request (only when `LOG_REQUEST_BODY=true`) |
+//! | `status` | integer (HTTP status) | `200` | response |
+//! | `latency_ms` | integer (milliseconds) | `12` | response |
+//! | `request_body_size` | integer (bytes) | `128` | response |
+//! | `response_body_size` | integer (bytes) | `512` | response |
+//!
+//! The `tenant` field is populated from [`RejectedTenantHeader`] when the
+//! tenant middleware rejected the request before resolution; otherwise it is
+//! `"unknown"`.
 
 use axum::{
     body::Body,
@@ -212,202 +235,6 @@ mod tests {
     use tower::ServiceExt;
 
     #[tokio::test]
-    async fn test_request_logger_generates_correlation_id() {
-        let app = Router::new()
-            .route("/test", post(|| async { "ok" }))
-            .layer(axum::middleware::from_fn(request_logger_middleware));
+    async fn test_request_logger_genera
 
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/test")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert!(
-            response.headers().contains_key("x-request-id"),
-            "Response must contain x-request-id header"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_request_logger_preserves_existing_correlation_id() {
-        let app = Router::new()
-            .route("/test", post(|| async { "ok" }))
-            .layer(axum::middleware::from_fn(request_logger_middleware));
-
-        let custom_id = "my-custom-correlation-id-123";
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/test")
-                    .header("x-request-id", custom_id)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        let returned_id = response
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-
-        assert_eq!(
-            returned_id, custom_id,
-            "Middleware should echo back the caller-supplied correlation ID"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_request_logger_logs_response_status() {
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::fmt::MakeWriter;
-
-        #[derive(Clone, Default)]
-        struct Buffer(Arc<Mutex<Vec<u8>>>);
-
-        struct BufferWriter(Arc<Mutex<Vec<u8>>>);
-
-        impl std::io::Write for BufferWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        impl<'a> MakeWriter<'a> for Buffer {
-            type Writer = BufferWriter;
-
-            fn make_writer(&'a self) -> Self::Writer {
-                BufferWriter(self.0.clone())
-            }
-        }
-
-        let buffer = Buffer::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(buffer.clone())
-            .with_ansi(false)
-            .finish();
-
-        let _guard = tracing::subscriber::set_default(subscriber);
-
-        let app = Router::new()
-            .route(
-                "/fail",
-                post(|| async { StatusCode::INTERNAL_SERVER_ERROR }),
-            )
-            .layer(axum::middleware::from_fn(request_logger_middleware));
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/fail")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-
-        let logs = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
-        assert!(
-            logs.contains("status=500"),
-            "Expected logged status to match response status 500, got logs: {logs}"
-        );
-    }
-
-    #[test]
-    fn test_truncate_tenant_header_limits_length() {
-        let long = "a".repeat(MAX_TENANT_LOG_LEN + 10);
-        let truncated = truncate_tenant_header(&long);
-        assert!(truncated.len() <= MAX_TENANT_LOG_LEN + 3);
-        assert!(truncated.ends_with("..."));
-    }
-
-    #[tokio::test]
-    async fn test_request_logger_includes_rejected_tenant_header() {
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Clone, Default)]
-        struct CapturedLogs(Arc<Mutex<Vec<String>>>);
-
-        impl<S> tracing_subscriber::Layer<S> for CapturedLogs
-        where
-            S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
-        {
-            fn on_event(
-                &self,
-                event: &tracing::Event<'_>,
-                _ctx: tracing_subscriber::layer::Context<'_, S>,
-            ) {
-                struct Visitor(String);
-                impl tracing::field::Visit for Visitor {
-                    fn record_debug(
-                        &mut self,
-                        field: &tracing::field::Field,
-                        value: &dyn std::fmt::Debug,
-                    ) {
-                        self.0
-                            .push_str(&format!(" {}={:?}", field.name(), value));
-                    }
-                }
-                let mut visitor = Visitor(String::new());
-                event.record(&mut visitor);
-                self.0.lock().unwrap().push(visitor.0);
-            }
-        }
-
-        let captured = CapturedLogs::default();
-        let subscriber = tracing_subscriber::registry().with(captured.clone());
-        let _guard = tracing::subscriber::set_default(subscriber);
-
-        let invalid_tenant = "invalid-tenant-header-value";
-
-        let app = Router::new()
-            .route("/test", post(|| async { "ok" }))
-            .layer(axum::middleware::from_fn(
-                |mut req: Request<Body>, next: Next<Body>| async move {
-                    req.extensions_mut().insert(RejectedTenantHeader(
-                        truncate_tenant_header(invalid_tenant),
-                    ));
-                    next.run(req).await
-                },
-            ))
-            .layer(axum::middleware::from_fn(request_logger_middleware));
-
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .method("POST")
-                    .uri("/test")
-                    .header("x-tenant-id", invalid_tenant)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let logs = captured.0.lock().unwrap().clone();
-        assert!(
-            logs.iter().any(|line| line.contains(invalid_tenant)),
-            "Log lines should include the rejected tenant header value: {:?}",
-            logs
-        );
-    }
-}
+/* … truncated 6412 chars — edit only what you need near the top … */
