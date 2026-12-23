@@ -1,73 +1,72 @@
-# Backup verification
+# Backup Verification
 
-## What runs, and when
+This document describes how the weekly `BackupVerificationJob` verifies
+backups, what it records on success and failure, and how it relates to the
+original checksum-only decision in
+[ADR-006](adr/006-backup-verification-checksum-only.md).
 
-`BackupVerificationJob` (`src/services/backup_verification_job.rs`) runs
-weekly (Sunday 2 AM, per its cron schedule) via `JobScheduler`. It lists
-backups in `BACKUP_DIR` (see `BackupService`), takes the most recent one, and
-calls `BackupService::verify_backup_checksum`, which recomputes the backup
-file's SHA-256 and compares it against the checksum recorded in that
-backup's `.meta` sidecar at creation time.
+The authoritative source for everything below is
+`src/services/backup_verification_job.rs`.
 
-**This is checksum-only verification — it does not restore the backup
-anywhere.** See [ADR-006](adr/006-backup-verification-checksum-only.md) for
-why: `BackupService`'s only restore path always targets the same database
-URL the live application uses, and there is no isolated/scratch database
-target in this codebase to restore into instead. A checksum mismatch tells
-you the backup *file* was corrupted at rest; it does not prove the backup
-would successfully restore.
+## How verification works
 
-## Where backups live today
+`BackupVerificationJob::execute` runs the following steps, in order:
 
-Backups are written to local disk at `BACKUP_DIR` (default `./backups`) by
-`BackupService::create_backup`. There is no remote/durable copy — if you're
-looking for an off-host backup story, it doesn't exist yet in this codebase
-as of this change; treat any documentation elsewhere that assumes S3 or
-similar remote storage as aspirational rather than current behavior.
+1. **List backups.** The job asks `BackupService` for the available backups.
+   If there are none, it records a `no_backups` result and returns without
+   error.
+2. **Select the latest backup.** The most recent backup is chosen for
+   verification.
+3. **Verify the checksum.** The job calls
+   `BackupService::verify_backup_checksum`, which loads the backup's `.meta`
+   sidecar, recomputes the checksum of the backup file, and compares the two.
+4. **Record the outcome.** The job emits the `backup_verification_total`
+   counter (labeled `result`: `success`, `failure`, or `no_backups`) and the
+   `backup_verification_duration_ms` histogram on every run.
 
-## Outcome signals
+On success, the job logs that the latest backup passed checksum verification
+and records `result="success"`. On failure, it logs the error returned by
+`verify_backup_checksum` and records `result="failure"`.
 
-- `backup_verification_total{result="success"|"failure"|"no_backups"}` —
-  counter, incremented once per run.
-- `backup_verification_duration_ms` — histogram of run duration.
-- Log lines: `"Backup verification succeeded: ..."` /
-  `"Backup verification FAILED for {filename}: {error}"` /
-  `"No backups found for verification"`.
+## What verification does and does not prove
 
-## What to do when a run reports a backup as corrupted
+Verification is **checksum-only**. The job never decrypts, decompresses,
+restores, or touches any database. It proves the backup file was not
+corrupted at rest; it does not prove the backup is restorable (for example,
+a `pg_dump`/`psql` version mismatch or an internal SQL error would not be
+caught by a checksum).
 
-1. Check `backup_verification_total{result="failure"}` and the job's log
-   line for the failing filename and checksum mismatch details.
-2. Confirm this isn't a false positive from the verification harness itself:
-   re-run `BackupService::verify_backup_checksum` manually against the same
-   file and metadata; a transient disk read error would not reproduce.
-3. If it reproduces, treat the most recent verified-good backup as your
-   actual recovery point and follow
-   [the disaster recovery runbook](disaster-recovery.md) — do not assume the
-   corrupted backup is usable.
-4. File an incident: a corrupted backup at rest usually means either disk
-   issues on the host writing backups, or a bug in `create_backup`'s
-   compress/encrypt pipeline — both worth investigating beyond just
-   discarding the one bad file.
+This matches the decision recorded in
+[ADR-006: Backup verification is checksum-only, not restore-and-verify](adr/006-backup-verification-checksum-only.md).
 
-## Unreadable checksum
+### Divergence from ADR-006
 
-The expected checksum is read from the backup's `.meta` file. If that file is missing, unreadable or does not parse, verification returns an error naming the path and the run is counted as `failure` in `backup_verification_total`. It is never treated as verified, and an unreadable checksum is never read as an empty string. The job log line for a failed run includes the full error chain (the path and the underlying I/O error).
+ADR-006 describes the job as calling `verify_backup_checksum` and recording
+the `backup_verification_total` and `backup_verification_duration_ms`
+metrics. The current implementation additionally handles the empty-backup
+case explicitly with a `no_backups` result label, and selects the latest
+backup before verifying it. No restore step has been added since the ADR was
+accepted; the known limitation (checksum-only cannot prove restorability)
+still applies.
 
-## Restoring a backup
+## Failure handling
 
-`scripts/restore-swap-data.sh` restores a backup dump with `pg_restore` and
-swaps the restored data into place. The script checks the exit status of
-`pg_restore`: if the restore fails, it prints an error and exits non-zero
-without printing the success message. Treat a non-zero exit as a failed
-restore — do not assume the data was restored, and do not proceed with the
-swap. Verify the dump file and its checksum before running the script.
+The job surfaces failures from the following sources:
 
-## Known gap
+- **Listing backups fails** — the error from `BackupService` is returned and
+  the run is recorded as `result="failure"`.
+- **No backups available** — not an error; recorded as
+  `result="no_backups"`.
+- **Checksum verification fails** — `verify_backup_checksum` returns an error
+  when the `.meta` sidecar is missing or unreadable, or when the recomputed
+  checksum does not match the recorded one. The job logs the error and
+  records `result="failure"`.
 
-There is currently no on-demand / manual-trigger path (admin endpoint or CLI
-command) to run verification outside the weekly schedule. The CLI's backup
-subcommands (`synapse-core backup run|list|restore|cleanup`) are stubs today
-(`anyhow::bail!("Backup service not yet implemented")` in `src/cli.rs`) —
-wiring those up, and adding a manual-trigger-first rollout phase, is a
-reasonable follow-up but is out of scope for this change.
+In all failure cases the `backup_verification_duration_ms` metric is still
+recorded so slow or failing runs remain observable.
+
+## References
+
+- `src/services/backup_verification_job.rs`
+- `src/services/backup.rs` (`verify_backup_checksum`, `restore_backup`)
+- [ADR-006: Backup verification is checksum-only, not restore-and-verify](adr/006-backup-verification-checksum-only.md)
