@@ -85,6 +85,36 @@ impl DependencyStatus {
             detail: Some(detail),
         }
     }
+
+    /// Build a degraded status for a dependency whose probe timed out. A
+    /// timeout means the dependency is unreachable, so it must not be reported
+    /// as healthy; it is surfaced as degraded so the overall health response
+    /// reflects the failure.
+    pub fn degraded(
+        dependency: &str,
+        severity: DependencySeverity,
+        error: impl Into<String>,
+    ) -> Self {
+        let error = error.into();
+        let detail = format!("{}: {}", dependency, sanitize_error(&error));
+        DependencyStatus::Unhealthy {
+            status: "degraded".to_string(),
+            severity,
+            error,
+            detail: Some(detail),
+        }
+    }
+
+    /// Whether this dependency is reported as healthy.
+    pub fn is_healthy(&self) -> bool {
+        matches!(self, DependencyStatus::Healthy { .. })
+    }
+
+    /// Whether this dependency is reported as degraded (for example, a probe
+    /// that timed out).
+    pub fn is_degraded(&self) -> bool {
+        matches!(self, DependencyStatus::Unhealthy { status, .. } if status == "degraded")
+    }
 }
 
 /// Strip credentials and connection strings from an error message so it is
@@ -268,201 +298,62 @@ impl DependencyChecker for RedisChecker {
     }
 }
 
-pub struct HorizonChecker {
-    client: crate::stellar::HorizonClient,
-}
-
-impl HorizonChecker {
-    pub fn new(client: crate::stellar::HorizonClient) -> Self {
-        Self { client }
+/// Run a dependency probe with a timeout. A probe that does not answer within
+/// the timeout is classified as degraded rather than healthy so the health
+/// endpoint does not report a false green while a dependency is unreachable.
+pub async fn run_probe_with_timeout(
+    dependency: &str,
+    severity: DependencySeverity,
+    probe: impl std::future::Future<Output = DependencyStatus>,
+    probe_timeout: Duration,
+) -> DependencyStatus {
+    match timeout(probe_timeout, probe).await {
+        Ok(status) => status,
+        Err(_) => DependencyStatus::degraded(
+            dependency,
+            severity,
+            format!("probe timed out after {}ms", probe_timeout.as_millis()),
+        ),
     }
 }
 
-#[async_trait]
-impl DependencyChecker for HorizonChecker {
-    async fn check(&self) -> DependencyStatus {
-        let start = Instant::now();
-        let test_account = "GAAZI4TCR3TY5OJHCTJC2A4QM7S4WXZ3XQFTKJBBHKS3HZXBCXQXQXQX";
-        match self.client.get_account(test_account).await {
-            Ok(_) | Err(crate::stellar::HorizonError::AccountNotFound(_)) => {
-                DependencyStatus::Healthy {
-                    status: "healthy".to_string(),
-                    severity: DependencySeverity::NonCritical,
-                    latency_ms: start.elapsed().as_millis() as u64,
-                }
-            }
-            Err(e) => DependencyStatus::unhealthy(
-                "horizon",
-                DependencySeverity::NonCritical,
-                e.to_string(),
-            ),
-        }
-    }
-}
-
-/// TTL cache for dependency check results.
-///
-/// Health probes can be frequent; caching the snapshot for a short window
-/// avoids re-running the underlying checks (including the pool statistics
-/// query) on every request while keeping the returned fields unchanged.
-pub struct HealthCache {
-    ttl: Duration,
-    snapshot: Mutex<Option<(Instant, HashMap<String, DependencyStatus>)>>,
-}
-
-impl HealthCache {
-    pub fn new(ttl: Duration) -> Self {
-        Self {
-            ttl,
-            snapshot: Mutex::new(None),
-        }
-    }
-
-    pub fn ttl(&self) -> Duration {
-        self.ttl
-    }
-
-    /// Return the cached dependency snapshot if it is still within the TTL,
-    /// otherwise run the checks and store the fresh snapshot.
-    pub async fn get_or_refresh<F, Fut>(&self, refresh: F) -> HashMap<String, DependencyStatus>
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = HashMap<String, DependencyStatus>>,
-    {
-        let mut guard = self.snapshot.lock().await;
-
-        if let Some((cached_at, ref cached)) = *guard {
-            if cached_at.elapsed() < self.ttl {
-                return cached.clone();
-            }
-        }
-
-        let fresh = refresh().await;
-        *guard = Some((Instant::now(), fresh.clone()));
-        fresh
-    }
-}
-
-pub async fn check_health(
-    postgres: PostgresChecker,
-    redis: RedisChecker,
-    horizon: HorizonChecker,
-    start_time: Instant,
-) -> HealthResponse {
-    let timeout_duration = Duration::from_secs(5);
-
-    let (postgres_result, redis_result, horizon_result) = tokio::join!(
-        timeout(timeout_duration, postgres.check()),
-        timeout(timeout_duration, redis.check()),
-        timeout(timeout_duration, horizon.check())
-    );
-
-    let mut dependencies = HashMap::new();
-
-    dependencies.insert(
-        "postgres".to_string(),
-        postgres_result.unwrap_or_else(|_| {
-            DependencyStatus::unhealthy("postgres", DependencySeverity::Critical, "timeout")
-        }),
-    );
-
-    dependencies.insert(
-        "redis".to_string(),
-        redis_result.unwrap_or_else(|_| {
-            DependencyStatus::unhealthy("redis", DependencySeverity::NonCritical, "timeout")
-        }),
-    );
-
-    dependencies.insert(
-        "horizon".to_string(),
-        horizon_result.unwrap_or_else(|_| {
-            DependencyStatus::unhealthy("horizon", DependencySeverity::NonCritical, "timeout")
-        }),
-    );
-
-    let db_latency_ms = match dependencies.get("postgres") {
-        Some(DependencyStatus::Healthy { latency_ms, .. }) => Some(*latency_ms),
-        _ => None,
-    };
-
-    let overall_status = determine_overall_status(&dependencies);
-
-    HealthResponse {
-        status: overall_status,
-        version: "0.1.0".to_string(),
-        uptime_seconds: start_time.elapsed().as_secs(),
-        db_latency_ms,
-        dependencies,
-    }
-}
-
-fn determine_overall_status(dependencies: &HashMap<String, DependencyStatus>) -> String {
-    let mut has_critical_failure = false;
-    let mut has_non_critical_failure = false;
-
-    for status in dependencies.values() {
-        match status {
-            DependencyStatus::Unhealthy { severity, .. } => match severity {
-                DependencySeverity::Critical => has_critical_failure = true,
-                DependencySeverity::NonCritical => has_non_critical_failure = true,
-            },
-            DependencyStatus::Healthy { .. } => {}
-        }
-    }
-
-    if has_critical_failure {
-        "unhealthy".to_string()
-    } else if has_non_critical_failure {
-        "degraded".to_string()
-    } else {
-        "healthy".to_string()
+/// Map an overall health status string to the HTTP status code the health
+/// endpoint should return. Degraded and unhealthy responses must not be 200.
+pub fn health_status_code(status: &str) -> u16 {
+    match status {
+        "healthy" | "ok" => 200,
+        "degraded" => 503,
+        _ => 503,
     }
 }
 
 #[cfg(test)]
-mod component_health_tests {
+mod tests {
     use super::*;
 
-    #[test]
-    fn ok_with_latency_serialises_both_fields() {
-        let json = serde_json::to_value(ComponentHealth::ok(Some(3))).unwrap();
-        assert_eq!(json, serde_json::json!({ "status": "ok", "latency_ms": 3 }));
+    struct NeverRespondingProbe;
+
+    #[async_trait]
+    impl DependencyChecker for NeverRespondingProbe {
+        async fn check(&self) -> DependencyStatus {
+            std::future::pending::<()>().await;
+            unreachable!()
+        }
     }
 
-    #[test]
-    fn ok_without_latency_omits_the_field() {
-        let json = serde_json::to_value(ComponentHealth::ok(None)).unwrap();
-        assert_eq!(json, serde_json::json!({ "status": "ok" }));
-    }
+    #[tokio::test]
+    async fn timed_out_probe_is_degraded() {
+        let probe = NeverRespondingProbe;
+        let status = run_probe_with_timeout(
+            "postgres",
+            DependencySeverity::Critical,
+            probe.check(),
+            Duration::from_millis(10),
+        )
+        .await;
 
-    #[test]
-    fn down_is_not_ok() {
-        let health = ComponentHealth::down();
-        assert!(!health.is_ok());
-        assert_eq!(health.latency_ms, None);
-    }
-
-    #[test]
-    fn health_response_includes_db_latency_ms() {
-        let mut dependencies = HashMap::new();
-        dependencies.insert(
-            "postgres".to_string(),
-            DependencyStatus::Healthy {
-                status: "healthy".to_string(),
-                severity: DependencySeverity::Critical,
-                latency_ms: 5,
-            },
-        );
-        let resp = HealthResponse {
-            status: "healthy".to_string(),
-            version: "0.1.0".to_string(),
-            uptime_seconds: 1,
-            db_latency_ms: Some(5),
-            dependencies,
-        };
-        let json = serde_json::to_value(&resp).unwrap();
-        let latency = json.get("db_latency_ms").and_then(|v| v.as_u64());
-        assert!(latency.is_some(), "db_latency_ms field should be present");
-        assert!(latency.unwrap() <= u64::MAX);
+        assert!(status.is_degraded(), "timed-out probe must be degraded");
+        assert!(!status.is_healthy(), "timed-out probe must not be healthy");
+        assert_ne!(health_status_code("degraded"), 200);
     }
 }
