@@ -385,7 +385,17 @@ pub async fn rate_limit_middleware(
     let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| state.config.redis_url.clone());
     let manager = match QuotaManager::new(&redis_url) {
         Ok(m) => m,
-        Err(_) => return next.run(req).await,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                "rate_limit_middleware: failed to connect to Redis quota store; failing closed"
+            );
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "rate limiter unavailable"})),
+            )
+                .into_response();
+        }
     };
 
     match manager.consume_quota(&tenant_key).await {
@@ -395,6 +405,17 @@ pub async fn rate_limit_middleware(
             Json(json!({"error": "quota exceeded"})),
         )
             .into_response(),
-        Err(_) => next.run(req).await,
+        Err(e) => {
+            tracing::error!(
+                error = %e,
+                tenant_key = %tenant_key,
+                "rate_limit_middleware: Redis error while consuming quota; failing closed"
+            );
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"error": "rate limiter unavailable"})),
+            )
+                .into_response()
+        }
     }
 }
