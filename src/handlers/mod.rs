@@ -11,7 +11,7 @@ pub mod settlements;
 pub mod stats;
 pub mod v1;
 pub mod v2;
-pub mod webhook;
+pub mod webhook_incoming;
 pub mod webhook_legacy;
 pub mod ws;
 pub mod ws_error;
