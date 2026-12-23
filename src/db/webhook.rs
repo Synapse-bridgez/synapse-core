@@ -163,40 +163,4 @@ pub struct ReplayDelivery {
 
 /// Result of a bounded replay delivery listing.
 #[derive(Debug, Clone)]
-pub struct ReplayDeliveryPage {
-    pub deliveries: Vec<ReplayDelivery>,
-    /// True when more rows exist beyond the requested limit.
-    pub truncated: bool,
-}
-
-/// Filters applied to the replay delivery listing query.
-#[derive(Debug, Clone, Default)]
-pub struct ReplayDeliveryFilter {
-    pub from: Option<DateTime<Utc>>,
-    pub to: Option<DateTime<Utc>>,
-    pub status: Option<String>,
-}
-
-/// Fetch a single webhook delivery scoped to the requesting tenant.
-///
-/// Returns `None` when the delivery does not exist *or* when it belongs to a
-/// different tenant, so callers can map both cases to `404 Not Found` without
-/// leaking the existence of other tenants' delivery ids.
-pub async fn get_delivery_for_tenant(
-    pool: &PgPool,
-    delivery_id: uuid::Uuid,
-    tenant_id: uuid::Uuid,
-) -> Result<Option<ReplayDelivery>, sqlx::Error> {
-    sqlx::query_as::<_, ReplayDelivery>(
-        r#"
-        SELECT id, tenant_id, endpoint_id, transaction_id, event_type, status,
-               attempt_count, created_at, last_attempt_at, next_attempt_at
-        FROM webhook_deliveries
-        WHERE id = $1 AND tenant_id = $2
-        "#,
-    )
-    .bind(delivery_id)
-    .bind(tenant_id)
-    .fetch_optional(pool)
-    .await
-}
+pub struct ReplayDe
