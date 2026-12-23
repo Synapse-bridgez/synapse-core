@@ -200,3 +200,6 @@ This project is licensed under the MIT License. See the LICENSE file for details
 
 <!-- handsoff-issue-1879 -->
 - #1879: Stellar client turns a malformed response body into a silent empty result
+
+<!-- handsoff-issue-1882 -->
+- #1882: Reconnection loop logs the same generic message on every failed attempt
