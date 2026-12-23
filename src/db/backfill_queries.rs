@@ -8,7 +8,52 @@
 use chrono::{DateTime, Utc};
 use sqlx::types::BigDecimal;
 use sqlx::{PgExecutor, Result};
+use std::str::FromStr;
 use uuid::Uuid;
+
+// ---------------------------------------------------------------------------
+// Amount validation
+// ---------------------------------------------------------------------------
+
+/// Typed error returned when a caller-supplied backfill amount is invalid.
+///
+/// Kept separate from `sqlx::Error` so callers can distinguish bad input from
+/// a failed database write (issue #1874).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackfillAmountError {
+    /// The amount string could not be parsed as a decimal.
+    Unparseable(String),
+    /// The amount parsed successfully but was zero or negative.
+    NonPositive(String),
+}
+
+impl std::fmt::Display for BackfillAmountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackfillAmountError::Unparseable(raw) => {
+                write!(f, "invalid backfill amount: could not parse {raw:?}")
+            }
+            BackfillAmountError::NonPositive(raw) => {
+                write!(f, "invalid backfill amount: {raw:?} must be positive")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BackfillAmountError {}
+
+/// Validate a decimal amount string for the backfill path.
+///
+/// Rejects anything that fails to parse or parses to `<= 0` before any query
+/// is issued.  Returns the parsed `BigDecimal` on success.
+pub fn validate_backfill_amount(raw: &str) -> std::result::Result<BigDecimal, BackfillAmountError> {
+    let parsed = BigDecimal::from_str(raw.trim())
+        .map_err(|_| BackfillAmountError::Unparseable(raw.to_string()))?;
+    if parsed <= BigDecimal::from(0) {
+        return Err(BackfillAmountError::NonPositive(raw.to_string()));
+    }
+    Ok(parsed)
+}
 
 // ---------------------------------------------------------------------------
 // Source: Phase 1 transactions
@@ -156,4 +201,47 @@ pub struct BackfillProgress {
     pub created: i64,
     pub skipped: i64,
     pub errors: i64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_zero_amount() {
+        assert_eq!(
+            validate_backfill_amount("0"),
+            Err(BackfillAmountError::NonPositive("0".to_string()))
+        );
+        assert_eq!(
+            validate_backfill_amount("0.00"),
+            Err(BackfillAmountError::NonPositive("0.00".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_negative_amount() {
+        assert_eq!(
+            validate_backfill_amount("-1.5"),
+            Err(BackfillAmountError::NonPositive("-1.5".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_non_numeric_amount() {
+        assert_eq!(
+            validate_backfill_amount("abc"),
+            Err(BackfillAmountError::Unparseable("abc".to_string()))
+        );
+        assert_eq!(
+            validate_backfill_amount(""),
+            Err(BackfillAmountError::Unparseable(String::new()))
+        );
+    }
+
+    #[test]
+    fn accepts_positive_amount() {
+        let parsed = validate_backfill_amount("12.34").expect("valid amount");
+        assert_eq!(parsed, BigDecimal::from_str("12.34").unwrap());
+    }
 }
