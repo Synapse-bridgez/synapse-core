@@ -197,3 +197,6 @@ This project is licensed under the MIT License. See the LICENSE file for details
 
 <!-- handsoff-issue-1682 -->
 - #1682: Rate-limit error responses do not include a Retry-After header
+
+<!-- handsoff-issue-1879 -->
+- #1879: Stellar client turns a malformed response body into a silent empty result
