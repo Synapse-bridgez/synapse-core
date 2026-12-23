@@ -47,12 +47,17 @@ customisations are preserved. To overwrite an existing file, pass `--force`:
 cargo xtask setup --force
 ```
 
+`.env.development` is only written once every setup step has succeeded. If a
+step fails partway through, no `.env.development` is left behind, so you can
+fix the problem and re-run `cargo xtask setup` to get the same result as a
+fresh clone.
+
 ---
 
 ## Prerequisites
 
 | Tool        | Version        | Installation                               |
-|-------------|----------------|---------------------------------------------|
+|-------------|----------------|--------------------------------------------|
 | Rust        | 1.84+ (stable) | [rustup.rs](https://rustup.rs/)            |
 | PostgreSQL  | 14+            | Via Docker (recommended) or native install |
 | Docker      | 20+            | [docker.com](https://docs.docker.com/get-docker/) |
@@ -285,118 +290,6 @@ This starts:
 
 **Hot reload:** Any change to a file under `src/` or `migrations/` triggers an automatic recompile and restart via `cargo-watch`. The first startup is slow (compiling from scratch); subsequent reloads are fast.
 
-**Database UI:** Open [http://localhost:8080](http://localhost:8080) in your browser. Use these credentials:
-- System: `PostgreSQL`
-- Server: `postgres`
-- Username: `synapse`
-- Password: `synapse`
-- Database: `synapse`
+**Database UI:** Open [http://localhost:8080](http://localhost:8080
 
-**Debug port:** Port `9229` is exposed for IDE debugger attachment (lldb-server / rust-gdb). Configure your IDE to connect to `localhost:9229`.
-
-**Cargo cache:** The `cargo_registry`, `cargo_git`, and `target_cache` Docker volumes persist the build cache between restarts, so you only pay the full compile cost once.
-
-To stop and remove dev containers:
-
-```bash
-docker compose -f docker-compose.dev.yml down
-```
-
-To also wipe the build cache volumes (forces a full recompile next time):
-
-```bash
-docker compose -f docker-compose.dev.yml down -v
-```
-
----
-
-## 9. Docker (Standalone)
-
-Build the image manually:
-
-```bash
-docker build -t synapse-core .
-```
-
-Run it (assumes PostgreSQL is reachable at the given URL):
-
-```bash
-docker run -p 3000:3000 \
-  -e DATABASE_URL=postgres://synapse:synapse@host.docker.internal:5432/synapse \
-  -e SERVER_PORT=3000 \
-  -e STELLAR_HORIZON_URL=https://horizon-testnet.stellar.org \
-  synapse-core
-```
-
-> **Note:** Use `host.docker.internal` (macOS/Windows) or `172.17.0.1` (Linux) to reach the host machine's PostgreSQL from inside a container.
-
----
-
-## 10. Project Structure
-
-```
-synapse-core/
-├── Cargo.toml               # Dependencies and workspace config
-├── .env.example              # Example environment variables
-├── docker-compose.yml        # Full-stack Docker setup
-├── dockerfile                # Multi-stage Rust build
-├── migrations/
-│   └── 20250216000000_init.sql  # Initial schema migration
-├── docs/
-│   ├── architecture.md       # System design & module docs
-│   └── setup.md              # This file
-├── src/
-│   ├── main.rs               # Entry point, server setup, migrations
-│   ├── config.rs             # Environment variable configuration
-│   ├── error.rs              # Custom error types (planned)
-│   ├── db/
-│   │   ├── mod.rs            # Connection pool creation
-│   │   └── models.rs         # Transaction struct & tests
-│   ├── handlers/
-│   │   ├── mod.rs            # Health check handler
-│   │   └── webhook.rs        # Callback handler (planned)
-│   ├── services/
-│   │   ├── mod.rs            # Service exports (planned)
-│   │   └── transaction_processor.rs  # Business logic (planned)
-│   └── stellar/
-│       ├── mod.rs            # Stellar module exports (planned)
-│       └── client.rs         # Horizon API client (planned)
-├── tests/
-│   └── integration_test.rs   # Integration tests (planned)
-└── .github/
-    └── workflows/
-        └── rust.yml          # CI pipeline
-```
-
----
-
-## API Endpoints
-
-| Method | Path                     | Status       | Description                              |
-|--------|--------------------------|--------------|------------------------------------------|
-| GET    | `/health`                | ✅ Active    | Health check — returns `"OK"`            |
-| POST   | `/callback/transaction`  | 🚧 Planned  | Receive Stellar Anchor Platform webhooks |
-| GET    | `/transactions`          | 🚧 Planned  | List transactions with pagination        |
-| GET    | `/transactions/:id`      | 🚧 Planned  | Get a single transaction by UUID         |
-
----
-
-## Troubleshooting
-
-| Problem                                | Solution                                                      |
-|----------------------------------------|---------------------------------------------------------------|
-| `DATABASE_URL must be set`             | Ensure `.env` exists and `DATABASE_URL` is set                |
-| `Failed to connect to test DB`         | Create the test DB: `CREATE DATABASE synapse_test;`           |
-| `SQLX_OFFLINE` errors in CI           | Run `cargo sqlx prepare` locally to generate offline query data |
-| Port already in use                    | Change `SERVER_PORT` in `.env` or stop the conflicting process |
-| Docker connection refused to Postgres  | Use `host.docker.internal` or `172.17.0.1` instead of `localhost` |
-
-## Missing configuration
-
-If required settings are missing, startup reports all of them in one error instead of stopping at the first. For example, with `DATABASE_URL` and `ANCHOR_WEBHOOK_SECRET` unset:
-
-```
-missing required environment variables: DATABASE_URL, ANCHOR_WEBHOOK_SECRET
-```
-
-Values that are present but invalid (an empty URL, a malformed `STELLAR_HORIZON_URL`, port `0`) are likewise listed together, separated by `;`.
+/* … truncated 4418 chars — edit only what you need near the top … */

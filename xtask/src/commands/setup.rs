@@ -30,7 +30,10 @@ pub struct SetupArgs {
 pub fn run(args: SetupArgs) -> anyhow::Result<()> {
     println!("==> synapse-core setup");
 
-    ensure_env_file(args.force)?;
+    // Build the env file contents in memory first; only commit it to disk once
+    // every preceding step has succeeded so a failed run never leaves a
+    // half-written .env.development behind.
+    let env_contents = prepare_env_file(args.force)?;
 
     require_database_url()?;
 
@@ -48,19 +51,24 @@ pub fn run(args: SetupArgs) -> anyhow::Result<()> {
         seed_data()?;
     }
 
+    if let Some(contents) = env_contents {
+        write_env_file(&contents)?;
+    }
+
     println!("\n✓ Setup complete — run `cargo run` to start the server.");
     Ok(())
 }
 
-/// Copy the `.env.development` template to the repo root, unless a file
-/// already exists and `--force` was not passed.
-fn ensure_env_file(force: bool) -> anyhow::Result<()> {
+/// Read the `.env.development` template into memory, unless a file already
+/// exists and `--force` was not passed. Returns `None` when the write should
+/// be skipped.
+fn prepare_env_file(force: bool) -> anyhow::Result<Option<String>> {
     let target = std::path::Path::new(".env.development");
     if target.exists() && !force {
         println!(
             "  .env.development already exists — skipped (pass --force to overwrite)."
         );
-        return Ok(());
+        return Ok(None);
     }
 
     let template = std::path::Path::new(".env.development");
@@ -71,7 +79,13 @@ fn ensure_env_file(force: bool) -> anyhow::Result<()> {
         );
     }
 
-    std::fs::copy(template, target)?;
+    let contents = std::fs::read_to_string(template)?;
+    Ok(Some(contents))
+}
+
+/// Commit the prepared `.env.development` contents to disk.
+fn write_env_file(contents: &str) -> anyhow::Result<()> {
+    std::fs::write(".env.development", contents)?;
     println!("  Wrote .env.development from template.");
     Ok(())
 }
