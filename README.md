@@ -197,3 +197,6 @@ This project is licensed under the MIT License. See the LICENSE file for details
 
 <!-- handsoff-issue-1682 -->
 - #1682: Rate-limit error responses do not include a Retry-After header
+
+<!-- handsoff-issue-1884 -->
+- #1884: `cargo xtask test` gives no way to run a single test file
