@@ -3,8 +3,14 @@
 ## Current status
 
 `GET /admin/locks` reads `lock_manager::lock_registry().snapshot()` and
-returns it as-is — the handler (`src/handlers/admin/locks.rs`) has no other
-logic. As of this fix, the registry is written to by:
+wraps that snapshot. The handler (`src/handlers/admin/locks.rs`) returns
+`{ "active_locks": <snapshot>, "total": <len>, "overdue": <count of
+entries with overdue: true> }`. `overdue` on each entry is refreshed inside
+`snapshot()` (`held_secs > expected_duration_secs * 2`). The snapshot
+itself is a `HashMap` iteration, so `active_locks` has no stable order; see
+[admin-endpoint-accessibility.md](admin-endpoint-accessibility.md) for the
+page-size, ordering, and error-shape contract. As of this fix, the registry
+is written to by:
 
 - **`LeaderElection`** (`src/services/lock_manager.rs`) — registers under
   `resource: "processor:leader"` on every successful acquire/renew, and

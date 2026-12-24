@@ -70,6 +70,47 @@ Authorization: Bearer <admin key>
 Lists previously generated reports, optionally filtered by `period`, newest
 `period_start` first.
 
+### Bulk transaction status update
+
+`src/handlers/admin/mod.rs` declares `pub mod bulk_status;`. The mounted
+route is `PATCH /admin/transactions/bulk-status`, handled by
+`bulk_update_status_api` in `src/handlers/admin/bulk_status.rs`.
+
+```
+PATCH /admin/transactions/bulk-status
+Authorization: Bearer <admin key>
+Content-Type: application/json
+
+{
+  "transaction_ids": ["<uuid>", "..."],
+  "status": "pending|processing|completed|failed",
+  "reason": "<optional string>"
+}
+```
+
+- `transaction_ids` is required and must contain 1–500 UUIDs. An empty list
+  returns `400` with `transaction_ids must not be empty`. More than 500 IDs
+  returns `400` with `transaction_ids must not exceed 500 items per request`.
+- `status` is required and must be one of `pending`, `processing`,
+  `completed`, or `failed`. Any other value returns `400`.
+- `reason` is optional. When present, it is stored on each successful
+  update's audit-log `new_val`.
+- Returns `{ "updated": <count>, "failed": <count>, "errors": [{ "transaction_id": <uuid>, "error": <string> }] }`
+  with HTTP `200` when the request itself is valid.
+
+Partial failure still returns `200`. After the request-level checks pass,
+each ID is evaluated on its own:
+
+- An ID that is not in `transactions` is recorded as `transaction not found`.
+- An ID whose current status cannot move to the requested `status` is
+  recorded as `Cannot transition from '<from>' to '<to>'`. Same-status
+  requests are accepted.
+- IDs that pass are updated; failed IDs are left unchanged and listed in
+  `errors`. `failed` equals the number of entries in `errors`.
+- If every ID fails, the response is still `200` with `"updated": 0`.
+- Successful updates are audit-logged with actor `admin` and action
+  `status_update`.
+
 ## Monitoring
 
 - `admin_audit_search_requests_total` — request count for the search

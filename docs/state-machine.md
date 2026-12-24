@@ -1,6 +1,6 @@
 # Transaction State Machine
 
-This document describes the transaction lifecycle and state transitions in Synapse Core.
+This document describes the transaction lifecycle and state transitions in Synapse Core. It is the canonical reference for state and transition names. Diagrams are in [`STATE_MACHINE_DIAGRAMS.md`](../STATE_MACHINE_DIAGRAMS.md).
 
 ## State Diagram
 
@@ -108,10 +108,29 @@ Invalid transitions return `AppError::InvalidStatusTransition` (HTTP 400, code `
 
 ---
 
+## Settlement State Machine
+
+Settlement names below match `SETTLEMENT_TRANSITIONS` in `src/validation/state_transitions.rs`. States: `completed`, `pending_review`, `disputed`, `adjusted`, `voided`.
+
+| From            | To              |
+|-----------------|-----------------|
+| completed       | pending_review  |
+| pending_review  | disputed        |
+| pending_review  | voided          |
+| pending_review  | completed       |
+| disputed        | adjusted        |
+| disputed        | voided          |
+| adjusted        | completed       |
+
+Same-state transitions (`X → X`) are always valid.
+
+---
+
 ## Code References
 
 ### Validation Function
 - `src/validation/state_machine.rs` — `validate_status_transition(from, to)`
+- `src/validation/state_transitions.rs` — `SETTLEMENT_TRANSITIONS`
 
 ### Status Update Sites
 - `src/services/transaction_processor.rs` — `CompleteStage::execute()` (pending/processing → completed)

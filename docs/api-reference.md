@@ -540,6 +540,12 @@ Response `200`:
 
 All admin endpoints require `Authorization: Bearer <ADMIN_API_KEY>`.
 
+Ordering, page size, and error response shape for the audit, locks, quota,
+and reconciliation admin endpoints are documented in
+[admin-endpoint-accessibility.md](admin-endpoint-accessibility.md). That
+contract is what a keyboard or screen-reader client should use to announce
+list position and failures.
+
 ### `PATCH /admin/transactions/bulk-status`
 
 Bulk update transaction statuses (max 500 per request).
@@ -574,6 +580,8 @@ Response `200`:
   "errors": []
 }
 ```
+
+Partial failure still returns `200`. Each ID is checked independently: a missing transaction is reported as `transaction not found`, and an illegal status transition is reported as `Cannot transition from '<from>' to '<to>'`. Valid IDs are updated; failed IDs appear in `errors` as `{ "transaction_id": "<uuid>", "error": "<message>" }`. `failed` equals the length of `errors`. An empty `transaction_ids` list, more than 500 IDs, or a `status` outside `pending`/`processing`/`completed`/`failed` returns `400` and updates nothing.
 
 ---
 

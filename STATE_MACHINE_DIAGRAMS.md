@@ -1,5 +1,7 @@
 # Unified State Machine Diagrams
 
+Canonical state and transition names are in [`docs/state-machine.md`](docs/state-machine.md).
+
 ## Transaction Status State Machine
 
 ```
@@ -54,14 +56,7 @@ completed ───┤                    ├─→ pending_review
              │                    │                │
              └────────────────────┴────────────────┴─→ completed
 
-Valid Transitions (7 total):
-├─ completed → pending_review    ✓
-├─ pending_review → disputed     ✓
-├─ pending_review → voided       ✓
-├─ pending_review → completed    ✓ (cancel review)
-├─ disputed → adjusted           ✓
-├─ disputed → voided             ✓
-└─ adjusted → completed          ✓
+Settlement transitions: see [`docs/state-machine.md`](docs/state-machine.md#settlement-state-machine).
 
 Same-state transitions: Always valid (idempotent)
 └─ X → X for any state          ✓
