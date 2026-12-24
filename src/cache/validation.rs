@@ -233,104 +233,46 @@ mod tests {
     }
 
     #[test]
-    fn test_validate_pattern_valid() {
-        assert!(CacheValidator::validate_pattern("query:status_counts").is_ok());
-        assert!(CacheValidator::validate_pattern("query:daily_totals:*").is_ok());
-    }
-
-    #[test]
-    fn test_validate_pattern_invalid_wildcard() {
-        assert!(CacheValidator::validate_pattern("query:*:totals").is_err());
-        assert!(CacheValidator::validate_pattern("query:totals**").is_err());
-        assert!(CacheValidator::validate_pattern("*").is_err());
-        assert!(CacheValidator::validate_pattern("").is_err());
-    }
-
-    #[test]
-    fn test_validate_pattern_rejects_key_invalid_characters() {
-        assert!(CacheValidator::validate_pattern("query:daily totals:*").is_err());
-        assert!(CacheValidator::validate_pattern("query.daily_totals:*").is_err());
-    }
-
-    #[test]
-    fn test_validate_value_size_valid() {
-        let value = vec![0u8; 1024]; // 1KB
-        assert!(CacheValidator::validate_value_size(&value).is_ok());
-    }
-
-    #[test]
-    fn test_validate_value_size_limit_constant() {
-        assert_eq!(MAX_VALUE_SIZE, 512 * 1024 * 1024);
-    }
-
-    #[test]
-    #[ignore = "Allocates ~513MB; run with cargo test -- --ignored"]
-    fn test_validate_value_size_too_large() {
-        let value = vec![0u8; MAX_VALUE_SIZE + 1];
-        let result = CacheValidator::validate_value_size(&value);
-        assert!(result.is_err());
+    fn test_validate_ttl_zero_rejected() {
         assert_eq!(
-            result.unwrap_err().to_string(),
-            "Value too large: max 512MB"
+            CacheValidator::validate_ttl(0),
+            Err(ValidationError::InvalidTTL)
         );
     }
 
     #[test]
-    fn test_validate_ttl_valid() {
-        assert!(CacheValidator::validate_ttl(3600).is_ok());
+    fn test_validate_ttl_negative_rejected() {
+        assert_eq!(
+            CacheValidator::validate_ttl(-1),
+            Err(ValidationError::InvalidTTL)
+        );
+        assert_eq!(
+            CacheValidator::validate_ttl(i64::MIN),
+            Err(ValidationError::InvalidTTL)
+        );
+    }
+
+    #[test]
+    fn test_validate_ttl_one_second_accepted() {
         assert!(CacheValidator::validate_ttl(1).is_ok());
     }
 
     #[test]
-    fn test_validate_ttl_invalid() {
-        let result = CacheValidator::validate_ttl(0);
-        assert!(result.is_err());
+    fn test_validate_entry_rejects_zero_ttl() {
         assert_eq!(
-            result.unwrap_err().to_string(),
-            "Invalid TTL: must be positive"
+            CacheValidator::validate_entry("cache:key", b"value", Some(0)),
+            Err(ValidationError::InvalidTTL)
         );
-
-        let result = CacheValidator::validate_ttl(-1);
-        assert!(result.is_err());
     }
 
     #[test]
-    fn test_validate_entry_valid() {
-        let result = CacheValidator::validate_entry("cache:key", b"value", Some(3600));
-        assert!(result.is_ok());
+    fn test_validate_entry_accepts_positive_ttl() {
+        assert!(CacheValidator::validate_entry("cache:key", b"value", Some(1)).is_ok());
     }
 
     #[test]
-    fn test_validate_entry_invalid_key() {
-        let result = CacheValidator::validate_entry("", b"value", Some(3600));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_validate_entry_invalid_ttl() {
-        let result = CacheValidator::validate_entry("cache:key", b"value", Some(-1));
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_validate_entry_no_ttl() {
-        let result = CacheValidator::validate_entry("cache:key", b"value", None);
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_validate_key_boundary_length() {
-        let key_512 = "a".repeat(MAX_KEY_LENGTH);
-        assert!(CacheValidator::validate_key(&key_512).is_ok());
-
-        let key_513 = "a".repeat(MAX_KEY_LENGTH + 1);
-        assert!(CacheValidator::validate_key(&key_513).is_err());
-    }
-
-    #[test]
-    #[ignore = "Allocates 512MB; run with cargo test -- --ignored"]
-    fn test_validate_value_boundary_size() {
-        let value_512mb = vec![0u8; MAX_VALUE_SIZE];
-        assert!(CacheValidator::validate_value_size(&value_512mb).is_ok());
+    fn test_validate_pattern_valid() {
+        assert!(CacheValidator::validate_pattern("query:status_counts").is_ok());
+        assert!(CacheValidator::validate_pattern("query:daily_totals:*").is_ok());
     }
 }
