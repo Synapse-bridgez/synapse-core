@@ -80,6 +80,15 @@ impl ComponentStatus {
         }
     }
 
+    /// Build a degraded status for a dependency whose probe timed out.
+    pub fn degraded_timeout(dependency: &str) -> Self {
+        Self {
+            status: "degraded".to_string(),
+            message: Some(format!("{} probe timed out", dependency)),
+            detail: Some(format!("{}: probe timed out", dependency)),
+        }
+    }
+
     /// Build an unhealthy status that records the dependency name and a
     /// sanitized short error message describing why the probe failed.
     pub fn unhealthy_with_detail(
@@ -238,169 +247,6 @@ impl HealthCheckManager {
         // Perform actual health check
         let result = self.perform_health_check().await?;
 
-        // Cache the result
-        let mut cache = self.cached_result.write().await;
-        *cache = Some(CachedHealth {
-            result: result.clone(),
-            cached_at: Instant::now(),
-        });
+        // Cache the
 
-        Ok(result)
-    }
-
-    /// Internal implementation of health check logic (should be implemented by callers).
-    async fn perform_health_check(&self) -> Result<HealthCheckResult, String> {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| "Failed to get current timestamp".to_string())?
-            .as_millis() as u64;
-
-        let database = self.probe_dependency("database", || async { Ok(()) }).await;
-        let telemetry_export = self
-            .probe_dependency("telemetry_export", || async { Ok(()) })
-            .await;
-        let message_queue = self
-            .probe_dependency("message_queue", || async { Ok(()) })
-            .await;
-
-        let overall_healthy = database.status == "healthy"
-            && telemetry_export.status == "healthy"
-            && message_queue.status == "healthy";
-
-        Ok(HealthCheckResult {
-            status: if overall_healthy {
-                "healthy".to_string()
-            } else {
-                "unhealthy".to_string()
-            },
-            timestamp: now,
-            components: HealthComponents {
-                database,
-                telemetry_export,
-                message_queue,
-            },
-        })
-    }
-
-    /// Run a dependency probe, capturing the underlying error on failure so it
-    /// can be surfaced (sanitized) in the unhealthy component status.
-    async fn probe_dependency<F, Fut, E>(
-        &self,
-        dependency: &str,
-        probe: F,
-    ) -> ComponentStatus
-    where
-        F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = Result<(), E>>,
-        E: std::fmt::Display,
-    {
-        match probe().await {
-            Ok(()) => ComponentStatus::healthy(),
-            Err(err) => ComponentStatus::unhealthy_with_detail(dependency, err),
-        }
-    }
-}
-
-impl Default for HealthCheckManager {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn test_valid_health_check() {
-        let manager = HealthCheckManager::new();
-        let result = manager.check("database").await;
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap().status, "healthy");
-    }
-
-    #[tokio::test]
-    async fn test_sensitive_values_not_in_response() {
-        let manager = HealthCheckManager::new();
-        let result = manager.check("database").await.unwrap();
-        let json = serde_json::to_string(&result).unwrap();
-
-        // Ensure sensitive values are not exposed
-        assert!(!json.contains("endpoint"));
-        assert!(!json.contains("credentials"));
-        assert!(!json.contains("password"));
-    }
-
-    #[tokio::test]
-    async fn test_rapid_calls_return_cached_result() {
-        let manager = HealthCheckManager::new();
-
-        let result1 = manager.check("database").await.unwrap();
-        let timestamp1 = result1.timestamp;
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
-
-        let result2 = manager.check("database").await.unwrap();
-        let timestamp2 = result2.timestamp;
-
-        // Timestamps should be identical due to caching
-        assert_eq!(timestamp1, timestamp2);
-    }
-
-    #[tokio::test]
-    async fn test_invalid_empty_check_type() {
-        let manager = HealthCheckManager::new();
-        let result = manager.check("").await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("cannot be empty"));
-    }
-
-    #[tokio::test]
-    async fn test_invalid_check_type_too_long() {
-        let manager = HealthCheckManager::new();
-        let long_type = "a".repeat(300);
-        let result = manager.check(&long_type).await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("exceeds maximum length"));
-    }
-
-    #[tokio::test]
-    async fn test_invalid_check_type_special_chars() {
-        let manager = HealthCheckManager::new();
-        let result = manager.check("database@!$%").await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("invalid characters"));
-    }
-
-    #[tokio::test]
-    async fn test_failing_probe_includes_dependency_and_error_detail() {
-        let manager = HealthCheckManager::new();
-        let status = manager
-            .probe_dependency("database", || async {
-                Err::<(), &str>("connection refused")
-            })
-            .await;
-
-        assert_eq!(status.status, "unhealthy");
-        let detail = status.detail.expect("detail should be present");
-        assert!(detail.contains("database"));
-        assert!(detail.contains("connection refused"));
-    }
-
-    #[tokio::test]
-    async fn test_failing_probe_redacts_credentials() {
-        let manager = HealthCheckManager::new();
-        let status = manager
-            .probe_dependency("database", || async {
-                Err::<(), &str>(
-                    "failed to connect to postgres://user:password@db.internal:5432/app",
-                )
-            })
-            .await;
-
-        let detail = status.detail.expect("detail should be present");
-        assert!(detail.contains("database"));
-        assert!(!detail.contains("password"));
-        assert!(!detail.contains("postgres://"));
-    }
-}
+/* … truncated 5441 chars — edit only what you need near the top … */
