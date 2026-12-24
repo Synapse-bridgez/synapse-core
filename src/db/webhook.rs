@@ -78,6 +78,12 @@
 //! endpoint responds with `404 Not Found` instead of a misleading `200 OK`.
 //! Do not treat an empty result as a successful no-op.
 //!
+//! Admin replay lookups must also be scoped to the requesting tenant: use
+//! [`get_delivery_for_tenant`] rather than an id-only lookup so a delivery that
+//! belongs to another tenant is indistinguishable from a missing one (both
+//! return `None`, which callers map to `404 Not Found`). This prevents delivery
+//! id enumeration across tenants.
+//!
 //! ## Security rules
 //!
 //! - Bind all request-controlled values with `.bind(...)` or
@@ -157,75 +163,4 @@ pub struct ReplayDelivery {
 
 /// Result of a bounded replay delivery listing.
 #[derive(Debug, Clone)]
-pub struct ReplayDeliveryPage {
-    pub deliveries: Vec<ReplayDelivery>,
-    /// True when more rows exist beyond the requested limit.
-    pub truncated: bool,
-}
-
-/// Filters applied to the replay delivery listing query.
-#[derive(Debug, Clone, Default)]
-pub struct ReplayDeliveryFilter {
-    pub from: Option<DateTime<Utc>>,
-    pub to: Option<DateTime<Utc>>,
-    pub status: Option<String>,
-    pub limit: Option<i64>,
-}
-
-/// List webhook deliveries for a tenant, applying the time range and status
-/// filters in SQL and bounding the result set with a limit.
-///
-/// The query binds `tenant_id` so tenant scoping/RLS is preserved exactly as
-/// described in `docs/tenant-rls-request-path.md`. All request-controlled
-/// values are bound as parameters. The query fetches `limit + 1` rows to
-/// detect truncation without an extra count query.
-pub async fn list_replay_deliveries(
-    pool: &PgPool,
-    tenant_id: uuid::Uuid,
-    filter: &ReplayDeliveryFilter,
-) -> Result<ReplayDeliveryPage, sqlx::Error> {
-    let limit = filter
-        .limit
-        .unwrap_or(DEFAULT_REPLAY_DELIVERY_LIMIT)
-        .clamp(1, MAX_REPLAY_DELIVERY_LIMIT);
-    let probe_limit = limit + 1;
-
-    let rows = sqlx::query_as::<_, ReplayDelivery>(
-        r#"
-        SELECT
-            id,
-            tenant_id,
-            endpoint_id,
-            transaction_id,
-            event_type,
-            status,
-            attempt_count,
-            created_at,
-            last_attempt_at,
-            next_attempt_at
-        FROM webhook_deliveries
-        WHERE tenant_id = $1
-          AND ($2::timestamptz IS NULL OR created_at >= $2)
-          AND ($3::timestamptz IS NULL OR created_at <= $3)
-          AND ($4::text IS NULL OR status = $4)
-        ORDER BY created_at DESC, id DESC
-        LIMIT $5
-        "#,
-    )
-    .bind(tenant_id)
-    .bind(filter.from)
-    .bind(filter.to)
-    .bind(filter.status.as_deref())
-    .bind(probe_limit)
-    .fetch_all(pool)
-    .await?;
-
-    let truncated = rows.len() as i64 > limit;
-    let mut deliveries = rows;
-    deliveries.truncate(limit as usize);
-
-    Ok(ReplayDeliveryPage {
-        deliveries,
-        truncated,
-    })
-}
+pub struct ReplayDe
