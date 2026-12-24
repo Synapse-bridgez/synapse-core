@@ -24,11 +24,22 @@ pub mod ws;
 pub use config::assets::AssetCache;
 pub use services::CacheConfig;
 
+// Error types — the primary error surface for handlers and services.
+pub use crate::error::{AppError, ErrorCatalogResponse, ErrorCode, ErrorResponse, RequestId};
+
+// Config types used by the binary and downstream integration crates.
+pub use crate::config::{AllowedIps, AppEnv, Config, DbTimeoutConfig, LogFormat, LogLevel};
+
+// Health and readiness types used by probe handlers and the startup path.
+pub use crate::health::{
+    ComponentHealth, DependencyStatus, DependencySeverity, HealthResponse,
+};
+pub use crate::readiness::{InitializationError, PoolHealth, ReadinessState};
+
 use crate::db::pool_manager::PoolManager;
 use crate::graphql::schema::AppSchema;
 use crate::handlers::profiling::ProfilingManager;
 use crate::handlers::ws::TransactionStatusUpdate;
-pub use crate::readiness::ReadinessState;
 use crate::secrets::SecretsStore;
 use crate::services::feature_flags::FeatureFlagService;
 use crate::services::query_cache::QueryCache;

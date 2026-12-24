@@ -2,6 +2,16 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
+// Re-export the validation/JSON-schema surface so callers that import from
+// `crate::schemas` and callers that import from `crate::validation::schemas`
+// both resolve to the same types. `validation::schemas` is the source of truth
+// for runtime validation; these re-exports make `crate::schemas` a stable
+// alias for that surface without duplicating any definitions.
+pub use crate::validation::schemas::{
+    validate_amount_positive, validate_amount_upper_bound, SchemaRegistry, LEDGER_AMOUNT_MAX,
+    SCHEMAS,
+};
+
 /// Transaction schema for OpenAPI documentation
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 pub struct TransactionSchema {
