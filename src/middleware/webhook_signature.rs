@@ -108,9 +108,9 @@ async fn valid_secrets(state: &AppState) -> Vec<String> {
 const SECRET_CONFIG_KEY: &str = "ANCHOR_WEBHOOK_SECRET";
 
 /// Fails closed when no signing secret is configured. This is a server
-/// misconfiguration, so it is a 500, but the log line names the missing key so
-/// it can be fixed, while the response body stays generic. The secret value is
-/// never logged (there is none to log).
+/// misconfiguration, so it returns 500. The log line and the response body
+/// both name the missing config key so operators can fix it immediately,
+/// while the secret value itself is never logged (there is none to log).
 fn secret_not_configured() -> Response {
     tracing::error!(
         config_key = SECRET_CONFIG_KEY,
@@ -119,7 +119,12 @@ fn secret_not_configured() -> Response {
     );
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": "webhook verification is unavailable" })),
+        Json(json!({
+            "error": format!(
+                "webhook signing secret is not configured; set the {} environment variable",
+                SECRET_CONFIG_KEY
+            )
+        })),
     )
         .into_response()
 }
@@ -329,7 +334,12 @@ mod tests {
         assert_eq!(res.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let body = hyper::body::to_bytes(res.into_body()).await.unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
-        assert!(!text.contains(SECRET_CONFIG_KEY), "body must not leak config names");
+        // The response body must name the missing config key so operators
+        // know exactly what to set, but must never contain a secret value.
+        assert!(
+            text.contains(SECRET_CONFIG_KEY),
+            "body must name the missing config key so operators can fix it: {text}"
+        );
     }
 
     #[test]
