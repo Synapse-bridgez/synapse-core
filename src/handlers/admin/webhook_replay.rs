@@ -27,6 +27,19 @@ pub struct ReplayWebhookRequest {
     pub timestamp: Option<DateTime<Utc>>,
 }
 
+/// Query parameters required to scope a single-webhook replay to a tenant.
+///
+/// The caller must supply the UUID of the tenant that owns the transaction.
+/// The handler passes it to [`queries::get_transaction_for_tenant`], which
+/// filters by `(id = $1 AND (tenant_id = $2 OR tenant_id IS NULL))`, so a
+/// delivery belonging to a different tenant will return 404 instead of
+/// being replayed (fixes #1847).
+#[derive(Debug, Deserialize)]
+pub struct ReplayTenantQuery {
+    /// UUID of the tenant that must own this transaction.
+    pub tenant_id: Uuid,
+}
+
 /// Validate that a replay timestamp is not in the future beyond the allowed skew.
 ///
 /// Returns the same error shape used for out-of-window timestamps.
@@ -149,9 +162,11 @@ pub struct FailedWebhookInfo {
 async fn get_webhook_payload_from_audit(
     pool: &PgPool,
     transaction_id: Uuid,
+    tenant_id: Uuid,
 ) -> Result<Transaction, AppError> {
-    // First, try to get the transaction directly
-    let transaction = queries::get_transaction(pool, transaction_id)
+    // Scope the lookup to the caller's tenant so a replay request cannot
+    // reach a transaction that belongs to a different tenant (fixes #1847).
+    let transaction = queries::get_transaction_for_tenant(pool, transaction_id, tenant_id)
         .await
         .map_err(|e| match e {
             sqlx::Error::RowNotFound => {
@@ -235,6 +250,7 @@ pub async fn list_failed_webhooks(
 pub async fn replay_webhook(
     State(pool): State<PgPool>,
     Path(transaction_id): Path<Uuid>,
+    Query(tenant_query): Query<ReplayTenantQuery>,
     Json(request): Json<ReplayWebhookRequest>,
 ) -> Result<impl IntoResponse, AppError> {
     tracing::info!(
@@ -248,8 +264,9 @@ pub async fn replay_webhook(
         validate_replay_timestamp(timestamp)?;
     }
 
-    // Retrieve the original payload from audit logs
-    let transaction = get_webhook_payload_from_audit(&pool, transaction_id).await?;
+    // Retrieve the original payload, scoped to the caller's tenant (fixes #1847).
+    let transaction =
+        get_webhook_payload_from_audit(&pool, transaction_id, tenant_query.tenant_id).await?;
 
     // Validate that we can replay this transaction
     if transaction.status == "completed" && !request.dry_run {
