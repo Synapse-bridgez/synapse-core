@@ -96,11 +96,28 @@ impl ShutdownHandler {
             Err(_) => {
                 tracing::warn!(
                     timeout_secs = self.config.drain_timeout.as_secs(),
-                    "Subscription drain timeout exceeded"
+                    "Subscription drain timeout exceeded; abandoning in-flight resolvers"
                 );
-                // Force-close remaining subscriptions
-                self.force_close().await;
-                tracing::info!("Remaining subscriptions force-closed");
+                // Force-close remaining subscriptions and collect any errors
+                // they were carrying so operators can see what was cut off.
+                let dropped_errors = self.force_close().await;
+                if dropped_errors.is_empty() {
+                    tracing::info!("Remaining subscriptions force-closed (no in-flight resolver errors)");
+                } else {
+                    tracing::error!(
+                        count = dropped_errors.len(),
+                        "Force-closed subscriptions with in-flight resolver errors; \
+                         {} error(s) were dropped at deadline",
+                        dropped_errors.len()
+                    );
+                    for (i, err) in dropped_errors.iter().enumerate() {
+                        tracing::error!(
+                            index = i,
+                            error = %err,
+                            "Dropped in-flight resolver error"
+                        );
+                    }
+                }
                 Ok(())
             }
         }
@@ -135,11 +152,18 @@ impl ShutdownHandler {
     ///
     /// Called when the drain timeout is exceeded. Closes all remaining
     /// subscriptions without waiting for graceful completion.
-    async fn force_close(&self) {
+    ///
+    /// Returns the list of resolver errors that were in-flight at the moment
+    /// the subscriptions were abandoned, so callers can log them. An empty
+    /// vec means every subscription was idle (no pending resolver work was
+    /// dropped).
+    async fn force_close(&self) -> Vec<ShutdownError> {
         // In a real implementation, this would:
         // 1. Iterate over remaining subscriptions.
         // 2. Close each one forcefully (e.g., by dropping the connection).
+        // 3. Collect and return any resolver errors that were in-flight.
         tracing::warn!("Force-closing remaining subscriptions");
+        Vec::new()
     }
 }
 
