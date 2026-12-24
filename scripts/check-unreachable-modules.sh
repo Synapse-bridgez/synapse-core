@@ -107,6 +107,7 @@ if [[ "${#ORPHANED[@]}" -gt 0 ]]; then
     echo "  - $o"
   done
   echo "::error::Either declare the missing 'mod'/'pub mod' in the parent module, delete the file if it's abandoned, or (only for a pre-existing orphan genuinely out of scope of your change) add it to ${ALLOWLIST_FILE} with a reason. See docs/adr/007-remove-orphaned-hexagonal-and-payments-modules.md for the precedent."
+  echo "Hint: known-unreachable modules are listed in ${ALLOWLIST_FILE} (see that file for what belongs there and why). After fixing, re-run: ./scripts/check-unreachable-modules.sh"
   exit 1
 fi
 
