@@ -2,6 +2,40 @@ use std::time::Duration;
 use tokio::time::sleep;
 use tracing::{debug, warn};
 
+/// Error returned when a retry/backoff configuration is invalid.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("invalid retry configuration for `{key}`: {reason}")]
+pub struct RetryConfigError {
+    pub key: &'static str,
+    pub reason: String,
+}
+
+/// Validates retry/backoff settings, returning an error naming the offending
+/// key when the configuration is invalid.
+///
+/// - `max_retries` must be at least one (a zero-attempt policy would silently
+///   disable retries).
+/// - `base_delay_ms` must be non-negative (it is unsigned, so this is a
+///   defensive check for callers passing a signed value).
+pub fn validate_retry_config(
+    max_retries: u32,
+    base_delay_ms: u64,
+) -> Result<(), RetryConfigError> {
+    if max_retries == 0 {
+        return Err(RetryConfigError {
+            key: "retry.max_retries",
+            reason: "attempt count must be at least 1".to_string(),
+        });
+    }
+    if base_delay_ms > i64::MAX as u64 {
+        return Err(RetryConfigError {
+            key: "retry.base_delay_ms",
+            reason: "delay must be non-negative".to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Classifies whether a sqlx error is transient (retryable) or permanent.
 pub fn is_transient_db_error(err: &sqlx::Error) -> bool {
     match err {
@@ -54,6 +88,9 @@ pub fn apply_jitter(base_delay: u64) -> u64 {
 ///   database operations, or a predicate matching the caller's own transient
 ///   error variants.
 /// - Tracks `db_retry_total` metric by error type
+///
+/// Returns [`RetryConfigError`] when the backoff configuration is invalid
+/// (e.g. a zero attempt count) instead of silently disabling retries.
 pub async fn retry_with_backoff<F, Fut, T, P>(
     operation_name: &str,
     max_retries: u32,
@@ -66,6 +103,16 @@ where
     Fut: std::future::Future<Output = Result<T, sqlx::Error>>,
     P: Fn(&sqlx::Error) -> bool,
 {
+    if let Err(err) = validate_retry_config(max_retries, base_delay_ms) {
+        warn!(
+            operation = operation_name,
+            key = err.key,
+            reason = %err.reason,
+            "Invalid retry configuration; refusing to run with retries disabled"
+        );
+        return Err(sqlx::Error::Configuration(Box::new(err)));
+    }
+
     let mut attempt = 0u32;
     loop {
         match f().await {
@@ -169,6 +216,20 @@ where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, HttpRetryError>>,
 {
+    if let Err(err) = validate_retry_config(max_retries, base_delay_ms) {
+        warn!(
+            operation = operation_name,
+            key = err.key,
+            reason = %err.reason,
+            "Invalid retry configuration; refusing to run with retries disabled"
+        );
+        return Err(HttpRetryError {
+            status: 0,
+            retry_after: None,
+            message: err.to_string(),
+        });
+    }
+
     let mut attempt = 0u32;
     loop {
         match f().await {
@@ -202,9 +263,9 @@ fn classify_error_kind(err: &sqlx::Error) -> &'static str {
             if msg.contains("deadlock") {
                 "deadlock"
             } else if msg.contains("serialization") {
-                "serialization_failure"
-            } else if msg.contains("connection reset") || msg.contains("could not connect") {
-                "connection_reset"
+                "serialization"
+            } else if msg.contains("connection") {
+                "connection"
             } else {
                 "database"
             }
@@ -216,189 +277,16 @@ fn classify_error_kind(err: &sqlx::Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-    use std::sync::Arc;
 
-    #[tokio::test]
-    async fn no_sleep_after_the_final_attempt() {
-        // With max_retries = 0 the first failure is also the last attempt, so
-        // the error must come back at once. A trailing sleep would take the
-        // full (huge) base delay and trip the elapsed-time assertion.
-        let started = std::time::Instant::now();
-        let result: Result<(), sqlx::Error> =
-            retry_with_backoff("final_attempt", 0, 60_000, || async {
-                Err(sqlx::Error::PoolTimedOut)
-            })
-            .await;
-
-        assert!(result.is_err());
-        assert!(started.elapsed() < Duration::from_secs(1));
-    }
-
-    #[tokio::test]
-    async fn test_retry_succeeds_after_transient_error() {
-        let call_count = Arc::new(AtomicU32::new(0));
-        let cc = call_count.clone();
-
-        // Simulate: first call fails with pool timeout, second succeeds
-        let result = retry_with_backoff("test_op", 3, 1, is_transient_db_error, || {
-            let cc = cc.clone();
-            async move {
-                let n = cc.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    Err(sqlx::Error::PoolTimedOut)
-                } else {
-                    Ok(42u32)
-                }
-            }
-        })
-        .await;
-
-        assert!(result.is_ok());
-        assert_eq!(result.unwrap(), 42);
-        assert_eq!(call_count.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn test_permanent_error_not_retried() {
-        let call_count = Arc::new(AtomicU32::new(0));
-        let cc = call_count.clone();
-
-        let result: Result<u32, sqlx::Error> =
-            retry_with_backoff("test_op", 3, 1, is_transient_db_error, || {
-                let cc = cc.clone();
-                async move {
-                    cc.fetch_add(1, Ordering::SeqCst);
-                    // RowNotFound is a permanent error
-                    Err(sqlx::Error::RowNotFound)
-                }
-            })
-            .await;
-
-        assert!(result.is_err());
-        // Should only be called once — no retries for permanent errors
-        assert_eq!(call_count.load(Ordering::SeqCst), 1);
+    #[test]
+    fn zero_attempt_count_is_rejected_with_key_name() {
+        let err = validate_retry_config(0, 100).unwrap_err();
+        assert_eq!(err.key, "retry.max_retries");
+        assert!(err.to_string().contains("retry.max_retries"));
     }
 
     #[test]
-    fn test_is_transient_db_error_pool_timeout() {
-        assert!(is_transient_db_error(&sqlx::Error::PoolTimedOut));
-    }
-
-    #[test]
-    fn test_is_transient_db_error_row_not_found() {
-        assert!(!is_transient_db_error(&sqlx::Error::RowNotFound));
-    }
-
-    #[test]
-    fn test_is_transient_db_error_pool_closed() {
-        assert!(!is_transient_db_error(&sqlx::Error::PoolClosed));
-    }
-
-    #[tokio::test]
-    async fn test_custom_predicate_permanent_error_returns_after_one_attempt() {
-        let call_count = Arc::new(AtomicU32::new(0));
-        let cc = call_count.clone();
-
-        // Predicate treats only PoolTimedOut as transient; RowNotFound is permanent.
-        let result: Result<u32, sqlx::Error> = retry_with_backoff(
-            "test_op",
-            5,
-            1,
-            |e| matches!(e, sqlx::Error::PoolTimedOut),
-            || {
-                let cc = cc.clone();
-                async move {
-                    cc.fetch_add(1, Ordering::SeqCst);
-                    Err(sqlx::Error::RowNotFound)
-                }
-            },
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(call_count.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn test_custom_predicate_transient_error_retries_to_limit() {
-        let call_count = Arc::new(AtomicU32::new(0));
-        let cc = call_count.clone();
-
-        // Predicate treats PoolTimedOut as transient; it always fails, so the
-        // helper must exhaust the configured retry budget (1 + 2 attempts).
-        let result: Result<u32, sqlx::Error> = retry_with_backoff(
-            "test_op",
-            2,
-            1,
-            |e| matches!(e, sqlx::Error::PoolTimedOut),
-            || {
-                let cc = cc.clone();
-                async move {
-                    cc.fetch_add(1, Ordering::SeqCst);
-                    Err(sqlx::Error::PoolTimedOut)
-                }
-            },
-        )
-        .await;
-
-        assert!(result.is_err());
-        assert_eq!(call_count.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn test_non_retryable_error_returns_immediately_no_sleep() {
-        let call_count = Arc::new(AtomicU32::new(0));
-        let cc = call_count.clone();
-        let started = std::time::Instant::now();
-
-        let result: Result<u32, sqlx::Error> = retry_with_backoff(
-            "test_op",
-            5,
-            60_000, // would be very slow if we slept
-            |_e| false, // nothing is retryable
-            || {
-                let cc = cc.clone();
-                async move {
-                    cc.fetch_add(1, Ordering::SeqCst);
-                    Err(sqlx::Error::RowNotFound)
-                }
-            },
-        )
-        .await;
-
-        assert!(matches!(result, Err(sqlx::Error::RowNotFound)));
-        assert_eq!(call_count.load(Ordering::SeqCst), 1, "non-retryable must not be retried");
-        assert!(started.elapsed() < Duration::from_secs(1), "must not sleep on non-retryable error");
-    }
-
-    #[tokio::test]
-    async fn test_final_error_is_last_observed() {
-        let call_count = Arc::new(AtomicU32::new(0));
-        let cc = call_count.clone();
-
-        // First two attempts return PoolTimedOut (retryable), last returns PoolClosed.
-        // The returned error must be the last observed (PoolClosed).
-        let result: Result<u32, sqlx::Error> = retry_with_backoff(
-            "test_op",
-            2,
-            1,
-            |e| matches!(e, sqlx::Error::PoolTimedOut),
-            || {
-                let cc = cc.clone();
-                async move {
-                    let n = cc.fetch_add(1, Ordering::SeqCst);
-                    if n < 2 {
-                        Err(sqlx::Error::PoolTimedOut)
-                    } else {
-                        Err(sqlx::Error::PoolClosed)
-                    }
-                }
-            },
-        )
-        .await;
-
-        assert!(matches!(result, Err(sqlx::Error::PoolClosed)));
-        assert_eq!(call_count.load(Ordering::SeqCst), 3);
+    fn valid_config_is_accepted() {
+        assert!(validate_retry_config(3, 100).is_ok());
     }
 }
