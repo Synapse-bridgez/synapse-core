@@ -179,3 +179,7 @@ Invalid transitions return:
   "status": 400
 }
 ```
+
+
+> **Cross-reference:** Settlement transition names used here match those in [`STATE_MACHINE_DIAGRAMS.md`](../STATE_MACHINE_DIAGRAMS.md). When renaming or adding a settlement transition, update both documents together to keep them consistent.
+
