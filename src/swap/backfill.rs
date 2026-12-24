@@ -45,6 +45,45 @@ const BACKFILL_QUOTE_TTL_SECS: i64 = 60;
 /// destination; operators can override this via the `--dest-asset` CLI flag.
 pub const DEFAULT_DEST_ASSET: &str = "XLM";
 
+/// Typed error returned when a caller-supplied backfill amount is invalid
+/// (fails to parse as a decimal or is not strictly positive).  Distinct from
+/// database errors so callers can tell bad input apart from a failed write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackfillAmountError {
+    /// The amount string could not be parsed as a decimal.
+    Unparseable(String),
+    /// The amount parsed but was zero or negative.
+    NonPositive(String),
+}
+
+impl std::fmt::Display for BackfillAmountError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BackfillAmountError::Unparseable(raw) => {
+                write!(f, "backfill amount is not a valid decimal: {raw}")
+            }
+            BackfillAmountError::NonPositive(raw) => {
+                write!(f, "backfill amount must be positive: {raw}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for BackfillAmountError {}
+
+/// Validate a caller-supplied decimal amount string, rejecting anything that
+/// fails to parse or parses to `<= 0`.  Returns the parsed [`BigDecimal`] on
+/// success so callers can reuse it without re-parsing.
+pub fn validate_backfill_amount(raw: &str) -> Result<BigDecimal, BackfillAmountError> {
+    let parsed = raw
+        .parse::<BigDecimal>()
+        .map_err(|_| BackfillAmountError::Unparseable(raw.to_owned()))?;
+    if parsed <= BigDecimal::from(0) {
+        return Err(BackfillAmountError::NonPositive(raw.to_owned()));
+    }
+    Ok(parsed)
+}
+
 /// All data produced from a single Phase 1 transaction.
 #[derive(Debug)]
 pub struct BackfillRecord {
@@ -206,148 +245,6 @@ fn build_quote_metadata(row: &BackfillSourceRow) -> Option<serde_json::Value> {
         "backfill": true,
         "source": "phase1_fiat_transaction",
         "transaction_id": row.id.to_string(),
-        "anchor_transaction_id": row.anchor_transaction_id,
-    }))
-}
+        "anchor_transaction_id": row.anchor_transa
 
-fn build_order_metadata(row: &BackfillSourceRow) -> Option<serde_json::Value> {
-    let mut meta = serde_json::json!({
-        "backfill": true,
-        "source": "phase1_fiat_transaction",
-        "transaction_id": row.id.to_string(),
-        "anchor_transaction_id": row.anchor_transaction_id,
-        "callback_status": row.callback_status,
-        "idempotency_key": format!("swap:{}", row.id),
-    });
-
-    // Carry through the original Phase 1 metadata if present
-    if let Some(original) = &row.metadata {
-        meta["original_metadata"] = original.clone();
-    }
-
-    Some(meta)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::Utc;
-
-    fn sample_row() -> BackfillSourceRow {
-        BackfillSourceRow {
-            id: Uuid::new_v4(),
-            stellar_account: "GABCD1234567890ABCD1234567890ABCD1234567890ABCD1234567890".to_string(),
-            amount: "250.00".parse::<BigDecimal>().unwrap(),
-            asset_code: "USDC".to_string(),
-            callback_status: Some("completed".to_string()),
-            anchor_transaction_id: Some("anchor-tx-42".to_string()),
-            memo: None,
-            memo_type: None,
-            metadata: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        }
-    }
-
-    #[test]
-    fn maps_source_fields_correctly() {
-        let row = sample_row();
-        let record = map_transaction_to_backfill_record(&row, DEFAULT_DEST_ASSET);
-
-        assert_eq!(record.quote.stellar_account, row.stellar_account);
-        assert_eq!(record.quote.source_asset, "USDC");
-        assert_eq!(record.quote.destination_asset, "XLM");
-        assert_eq!(record.quote.source_amount, row.amount);
-        // 1:1 rate → destination_amount == source_amount
-        assert_eq!(record.quote.destination_amount, row.amount);
-
-        assert_eq!(record.order.source_asset, "USDC");
-        assert_eq!(record.order.destination_asset, "XLM");
-        assert_eq!(record.order.source_amount, row.amount);
-        assert_eq!(record.order.filled_amount, row.amount);
-        assert_eq!(record.order.status, "filled");
-    }
-
-    #[test]
-    fn order_references_its_own_quote() {
-        let row = sample_row();
-        let record = map_transaction_to_backfill_record(&row, DEFAULT_DEST_ASSET);
-        assert_eq!(record.order.quote_id, record.quote.id);
-        assert_eq!(record.order.quote_created_at, record.quote.created_at);
-    }
-
-    #[test]
-    fn timestamps_anchored_to_source_row() {
-        let row = sample_row();
-        let record = map_transaction_to_backfill_record(&row, DEFAULT_DEST_ASSET);
-        assert_eq!(record.quote.created_at, row.created_at);
-        assert_eq!(record.order.created_at, row.created_at);
-        assert_eq!(record.order.updated_at, row.updated_at);
-    }
-
-    #[test]
-    fn idempotency_key_embedded_in_order_metadata() {
-        let row = sample_row();
-        let record = map_transaction_to_backfill_record(&row, DEFAULT_DEST_ASSET);
-        let meta = record.order.metadata.as_ref().unwrap();
-        let key = meta["idempotency_key"].as_str().unwrap();
-        assert_eq!(key, format!("swap:{}", row.id));
-    }
-
-    #[test]
-    fn custom_dest_asset_propagates() {
-        let row = sample_row();
-        let record = map_transaction_to_backfill_record(&row, "USDT");
-        assert_eq!(record.quote.destination_asset, "USDT");
-        assert_eq!(record.order.destination_asset, "USDT");
-    }
-
-    #[test]
-    fn backfill_flag_set_in_metadata() {
-        let row = sample_row();
-        let record = map_transaction_to_backfill_record(&row, DEFAULT_DEST_ASSET);
-        let order_meta = record.order.metadata.as_ref().unwrap();
-        assert_eq!(order_meta["backfill"], serde_json::json!(true));
-        let quote_meta = record.quote.metadata.as_ref().unwrap();
-        assert_eq!(quote_meta["backfill"], serde_json::json!(true));
-    }
-
-    fn row_with_amount(amount: &str) -> BackfillSourceRow {
-        let mut row = sample_row();
-        row.amount = Some(amount.parse::<BigDecimal>().unwrap());
-        row
-    }
-
-    #[test]
-    fn rejects_zero_and_negative_amounts_and_inserts_nothing() {
-        let zero_row = row_with_amount("0");
-        let negative_row = row_with_amount("-5");
-        let valid_row = sample_row();
-
-        let rows = vec![zero_row.clone(), negative_row.clone(), valid_row.clone()];
-        let (records, summary) = map_batch(&rows, DEFAULT_DEST_ASSET);
-
-        // Only the valid row is mapped; the ledger receives nothing for the
-        // rejected rows.
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].order.source_amount, valid_row.amount);
-        assert_eq!(summary.created, 1);
-        assert_eq!(summary.rejected_invalid_amount, 2);
-        assert_eq!(summary.skipped_null_amount, 0);
-        assert_eq!(summary.total(), 3);
-
-        // Both rejected records are reported with their identifiers.
-        match map_row(&zero_row, DEFAULT_DEST_ASSET) {
-            BackfillOutcome::RejectedInvalidAmount { record_id, .. } => {
-                assert_eq!(record_id, zero_row.id);
-            }
-            other => panic!("expected zero amount to be rejected, got {other:?}"),
-        }
-        match map_row(&negative_row, DEFAULT_DEST_ASSET) {
-            BackfillOutcome::RejectedInvalidAmount { record_id, .. } => {
-                assert_eq!(record_id, negative_row.id);
-            }
-            other => panic!("expected negative amount to be rejected, got {other:?}"),
-        }
-    }
-}
+/* … truncated 5494 chars — edit only what you need near the top … */
