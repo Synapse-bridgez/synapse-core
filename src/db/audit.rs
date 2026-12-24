@@ -175,6 +175,12 @@ pub const PAGINATED_AUDIT_LOGS_QUERY: &str = r#"
 
 /// Fetch a single page of audit log entries, ordered newest first.
 ///
+/// Pagination is pushed entirely into the database: the SQL query applies
+/// `LIMIT` and, when `cursor` is supplied, a `(timestamp, entity_id) <
+/// (cursor_ts, cursor_id)` keyset predicate. Only the requested page is
+/// transferred over the wire — the full `audit_logs` table is never
+/// materialised in application memory and then sliced.
+///
 /// `limit` is applied in SQL; callers are responsible for enforcing any
 /// page-size cap before calling this. `cursor` is the decoded `(timestamp,
 /// entity_id)` pair from the previous page's `next_cursor`; when `None` the

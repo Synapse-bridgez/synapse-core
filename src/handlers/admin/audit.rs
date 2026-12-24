@@ -195,9 +195,10 @@ pub async fn search_audit_logs_handler(
         cursor,
     };
 
-    // Pagination is pushed into SQL via `search_audit_logs`, which applies
-    // `LIMIT`/`OFFSET` (and the keyset cursor) in the query itself, so we no
-    // longer read the full result set into memory and slice it here.
+    // Pagination is pushed into SQL via `search_audit_logs`: the query applies
+    // a `LIMIT` and an optional keyset cursor predicate on `(timestamp, id)`,
+    // so only the requested page is fetched from the database — the full result
+    // set is never materialised in memory and then sliced.
     let (total, rows) = search_audit_logs(&state.app_state.db, &params)
         .await
         .map_err(|e| AppError::DatabaseError(e.to_string()))?;
