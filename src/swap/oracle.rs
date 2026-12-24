@@ -83,34 +83,92 @@ pub fn validate_price(raw: &str) -> Result<BigDecimal, OraclePriceError> {
     BigDecimal::from_str(raw.trim()).map_err(|_| OraclePriceError::NotFinite(raw.to_string()))
 }
 
+/// A typed price quote returned by an oracle lookup.
+///
+/// Callers should use this type rather than a bare `BigDecimal` so that
+/// staleness (`quoted_at`) and attribution (`source`) travel with the price
+/// value. This is the stable public type for the crate's oracle surface.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OracleQuote {
+    /// Mid price of the pair, expressed as quote-per-base.
+    pub price: BigDecimal,
+    /// Wall-clock time at which this quote was produced or last updated.
+    pub quoted_at: DateTime<Utc>,
+    /// Identifier of the price source that produced this quote
+    /// (e.g. `"primary"`, `"static"`, `"fallback"`).
+    pub source: String,
+}
+
 /// Holds the last accepted oracle price for a pair.
 #[derive(Debug, Clone)]
 pub struct OraclePriceFeed {
     price: BigDecimal,
+    /// Timestamp of the last successful `update_from_raw` call, or the
+    /// construction time when the feed was seeded with an initial price.
+    quoted_at: DateTime<Utc>,
+    /// Source identifier recorded at the last successful update.
+    source: String,
 }
 
 impl OraclePriceFeed {
     /// Build a feed seeded with an initial (already validated) price.
-    pub fn new(initial: BigDecimal) -> Self {
-        Self { price: initial }
+    ///
+    /// `source` identifies the feed that provided the initial price
+    /// (e.g. `"primary"`, `"static"`).
+    pub fn new(initial: BigDecimal, source: impl Into<String>) -> Self {
+        Self {
+            price: initial,
+            quoted_at: Utc::now(),
+            source: source.into(),
+        }
     }
 
-    /// Read the current price. Signature is stable for callers such as
-    /// `src/swap/mod.rs`.
+    /// Return a typed [`OracleQuote`] carrying the current price, its
+    /// timestamp, and the source that produced it.
+    ///
+    /// Prefer this over [`current_price`](Self::current_price) when the caller
+    /// needs to reason about staleness or attribution.
+    pub fn quote(&self) -> OracleQuote {
+        OracleQuote {
+            price: self.price.clone(),
+            quoted_at: self.quoted_at,
+            source: self.source.clone(),
+        }
+    }
+
+    /// Read the current price as a bare `BigDecimal`.
+    ///
+    /// Convenience wrapper around [`quote`](Self::quote) for callers that only
+    /// need the price scalar. New callers should prefer `quote()` so they also
+    /// receive the timestamp and source.
     pub fn current_price(&self) -> BigDecimal {
-        self.price.clone()
+        self.quote().price
     }
 
     /// Parse and validate an incoming price, updating the stored price only
-    /// when it is finite and strictly positive. Returns a typed error and
-    /// keeps the previous price otherwise.
-    pub fn update_from_raw(&mut self, raw: &str) -> Result<BigDecimal, OraclePriceError> {
+    /// when it is finite and strictly positive. Returns the new [`OracleQuote`]
+    /// on success, or a typed error — keeping the previous price — on failure.
+    ///
+    /// `source` identifies the feed providing the update. `quoted_at` is the
+    /// wall-clock time to record for the quote; pass `Utc::now()` when the
+    /// caller has no better timestamp.
+    pub fn update_from_raw(
+        &mut self,
+        raw: &str,
+        source: impl Into<String>,
+        quoted_at: DateTime<Utc>,
+    ) -> Result<OracleQuote, OraclePriceError> {
         let validated = validate_price(raw)?;
         self.price = validated.clone();
-        Ok(validated)
+        self.source = source.into();
+        self.quoted_at = quoted_at;
+        Ok(OracleQuote {
+            price: validated,
+            quoted_at: self.quoted_at,
+            source: self.source.clone(),
+        })
     }
 }
-=======
 
 /// A fixed-price adapter, useful for the primary feed and for tests.
 #[derive(Debug, Clone)]
@@ -514,13 +572,13 @@ mod price_validation_tests {
     use std::str::FromStr;
 
     fn feed() -> OraclePriceFeed {
-        OraclePriceFeed::new(BigDecimal::from_str("100").unwrap())
+        OraclePriceFeed::new(BigDecimal::from_str("100").unwrap(), "test")
     }
 
     #[test]
     fn rejects_nan_and_keeps_previous_price() {
         let mut f = feed();
-        let err = f.update_from_raw("NaN").unwrap_err();
+        let err = f.update_from_raw("NaN", "test", Utc::now()).unwrap_err();
         assert!(matches!(err, OraclePriceError::NotFinite(_)));
         assert_eq!(f.current_price(), BigDecimal::from_str("100").unwrap());
     }
@@ -528,7 +586,7 @@ mod price_validation_tests {
     #[test]
     fn rejects_positive_infinity_and_keeps_previous_price() {
         let mut f = feed();
-        let err = f.update_from_raw("inf").unwrap_err();
+        let err = f.update_from_raw("inf", "test", Utc::now()).unwrap_err();
         assert!(matches!(err, OraclePriceError::NotFinite(_)));
         assert_eq!(f.current_price(), BigDecimal::from_str("100").unwrap());
     }
@@ -536,7 +594,7 @@ mod price_validation_tests {
     #[test]
     fn rejects_negative_infinity_and_keeps_previous_price() {
         let mut f = feed();
-        let err = f.update_from_raw("-inf").unwrap_err();
+        let err = f.update_from_raw("-inf", "test", Utc::now()).unwrap_err();
         assert!(matches!(err, OraclePriceError::NotFinite(_)));
         assert_eq!(f.current_price(), BigDecimal::from_str("100").unwrap());
     }
@@ -544,7 +602,7 @@ mod price_validation_tests {
     #[test]
     fn rejects_zero_and_keeps_previous_price() {
         let mut f = feed();
-        let err = f.update_from_raw("0.0").unwrap_err();
+        let err = f.update_from_raw("0.0", "test", Utc::now()).unwrap_err();
         assert!(matches!(err, OraclePriceError::NotPositive(_)));
         assert_eq!(f.current_price(), BigDecimal::from_str("100").unwrap());
     }
@@ -552,7 +610,7 @@ mod price_validation_tests {
     #[test]
     fn rejects_negative_and_keeps_previous_price() {
         let mut f = feed();
-        let err = f.update_from_raw("-42.5").unwrap_err();
+        let err = f.update_from_raw("-42.5", "test", Utc::now()).unwrap_err();
         assert!(matches!(err, OraclePriceError::NotPositive(_)));
         assert_eq!(f.current_price(), BigDecimal::from_str("100").unwrap());
     }
@@ -560,8 +618,28 @@ mod price_validation_tests {
     #[test]
     fn accepts_valid_positive_price() {
         let mut f = feed();
-        let updated = f.update_from_raw("123.45").unwrap();
-        assert_eq!(updated, BigDecimal::from_str("123.45").unwrap());
+        let now = Utc::now();
+        let quote = f.update_from_raw("123.45", "primary", now).unwrap();
+        assert_eq!(quote.price, BigDecimal::from_str("123.45").unwrap());
+        assert_eq!(quote.source, "primary");
+        assert_eq!(quote.quoted_at, now);
         assert_eq!(f.current_price(), BigDecimal::from_str("123.45").unwrap());
+    }
+
+    #[test]
+    fn quote_carries_price_timestamp_and_source() {
+        let initial = BigDecimal::from_str("50").unwrap();
+        let f = OraclePriceFeed::new(initial.clone(), "static");
+        let q = f.quote();
+        assert_eq!(q.price, initial);
+        assert_eq!(q.source, "static");
+        // quoted_at is set at construction; just verify it is in the past or now
+        assert!(q.quoted_at <= Utc::now());
+    }
+
+    #[test]
+    fn current_price_delegates_to_quote() {
+        let f = OraclePriceFeed::new(BigDecimal::from_str("77").unwrap(), "test");
+        assert_eq!(f.current_price(), f.quote().price);
     }
 }
