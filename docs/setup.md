@@ -47,12 +47,17 @@ customisations are preserved. To overwrite an existing file, pass `--force`:
 cargo xtask setup --force
 ```
 
+`.env.development` is only written once every setup step has succeeded. If a
+step fails partway through, no `.env.development` is left behind, so you can
+fix the problem and re-run `cargo xtask setup` to get the same result as a
+fresh clone.
+
 ---
 
 ## Prerequisites
 
 | Tool        | Version        | Installation                               |
-|-------------|----------------|---------------------------------------------|
+|-------------|----------------|--------------------------------------------|
 | Rust        | 1.84+ (stable) | [rustup.rs](https://rustup.rs/)            |
 | PostgreSQL  | 14+            | Via Docker (recommended) or native install |
 | Docker      | 20+            | [docker.com](https://docs.docker.com/get-docker/) |
@@ -421,4 +426,4 @@ If required settings are missing, startup reports all of them in one error inste
 missing required environment variables: DATABASE_URL, ANCHOR_WEBHOOK_SECRET
 ```
 
-Values that are present but invalid (an empty URL, a malformed `STELLAR_HORIZON_URL`, port `0`) are likewise listed together, separated by `;`.
+/* … truncated 4418 chars — edit only what you need near the top … */

@@ -203,3 +203,6 @@ This project is licensed under the MIT License. See the LICENSE file for details
 
 <!-- handsoff-issue-1882 -->
 - #1882: Reconnection loop logs the same generic message on every failed attempt
+
+<!-- handsoff-issue-1884 -->
+- #1884: `cargo xtask test` gives no way to run a single test file
