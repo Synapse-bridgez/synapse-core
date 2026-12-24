@@ -16,6 +16,12 @@ const MIN_TOKEN_LENGTH: usize = 20;
 /// Maximum token length
 const MAX_TOKEN_LENGTH: usize = 1024;
 
+/// Minimum password length
+const MIN_PASSWORD_LENGTH: usize = 1;
+
+/// Maximum password length
+const MAX_PASSWORD_LENGTH: usize = 1024;
+
 /// Cached regex for API key validation
 fn api_key_pattern() -> &'static Regex {
     static PATTERN: OnceLock<Regex> = OnceLock::new();
@@ -85,6 +91,40 @@ pub fn validate_token(token: &str) -> Result<(), String> {
         return Err(format!(
             "Token must not exceed {} characters",
             MAX_TOKEN_LENGTH
+        ));
+    }
+
+    Ok(())
+}
+
+/// Validates a password for length and non-emptiness.
+///
+/// # Arguments
+/// * `password` - The password to validate
+///
+/// # Returns
+/// * `Ok(())` if the password is valid
+/// * `Err(String)` with a descriptive error message if invalid
+///
+/// # Security
+/// - Rejects empty and whitespace-only passwords before hashing or rate-limit accounting
+/// - Enforces a maximum length to prevent resource exhaustion
+pub fn validate_password(password: &str) -> Result<(), String> {
+    if password.trim().is_empty() {
+        return Err("Password cannot be empty".to_string());
+    }
+
+    if password.len() < MIN_PASSWORD_LENGTH {
+        return Err(format!(
+            "Password must be at least {} characters long",
+            MIN_PASSWORD_LENGTH
+        ));
+    }
+
+    if password.len() > MAX_PASSWORD_LENGTH {
+        return Err(format!(
+            "Password must not exceed {} characters",
+            MAX_PASSWORD_LENGTH
         ));
     }
 
@@ -165,6 +205,27 @@ mod tests {
     fn test_token_too_long() {
         let token = "a".repeat(MAX_TOKEN_LENGTH + 1);
         assert!(validate_token(&token).is_err());
+    }
+
+    #[test]
+    fn test_valid_password() {
+        assert!(validate_password("correct-horse-battery-staple").is_ok());
+    }
+
+    #[test]
+    fn test_password_empty() {
+        assert!(validate_password("").is_err());
+    }
+
+    #[test]
+    fn test_password_whitespace_only() {
+        assert!(validate_password("   \t\n").is_err());
+    }
+
+    #[test]
+    fn test_password_too_long() {
+        let password = "a".repeat(MAX_PASSWORD_LENGTH + 1);
+        assert!(validate_password(&password).is_err());
     }
 
     #[test]
