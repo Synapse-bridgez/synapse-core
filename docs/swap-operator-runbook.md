@@ -240,20 +240,37 @@ psql $DATABASE_URL -c "SELECT COUNT(*) FROM swap_orders WHERE status NOT IN ('fi
 
 # Circuit breaker states
 psql $DATABASE_URL -c "SELECT component, state, failure_count FROM circuit_breaker_state;"
-
-# Last 10 swap events
-psql $DATABASE_URL -c "SELECT order_id, from_status, to_status, created_at FROM swap_events ORDER BY created_at DESC LIMIT 10;"
 ```
 
 ---
 
 ## Scheduled Job Health
 
-| Job | Schedule | Expected behavior | How to verify |
-|---|---|---|---|
-| Partition maintenance | Daily | Creates next-month partitions | `SELECT ensure_swap_partitions(6);` |
-| Stuck order watchdog | Every 5 min | Quarantines stale executing orders | Check `transaction_dlq` table |
-| Circuit breaker reset | Every 30 s | Probes LP and resets open circuits | `SELECT state FROM circuit_breaker_state;` |
-| Backup | Daily 02:00 | Creates encrypted backup | Check `var/backup/` logs |
+### Backing up swap data
 
-If a job has not run within 2× its expected interval, check `cron` logs and the `cron_jobs` table (if present), and restart the relevant service.
+Use `scripts/backup-swap-data.sh` to snapshot swap tables before maintenance or incident intervention. Requires `DATABASE_URL` (or `PG*` connection env vars) and a writable output directory.
+
+```bash
+# Backup swap data (set DATABASE_URL first)
+DATABASE_URL="$DATABASE_URL" ./scripts/backup-swap-data.sh
+```
+
+### Restoring swap data
+
+Use `scripts/restore-swap-data.sh` to restore a snapshot produced by the backup script. Requires `DATABASE_URL` and the path to the backup file.
+
+```bash
+# Restore swap data from a backup file
+DATABASE_URL="$DATABASE_URL" ./scripts/restore-swap-data.sh <backup-file>
+```
+
+### Backfilling fiat-to-swap records
+
+Use `scripts/backfill-fiat-to-swap.sh` to backfill swap records for historical fiat transactions. Requires `DATABASE_URL`; pass the tenant id (and optional date range) as arguments.
+
+```bash
+# Backfill fiat-to-swap records for a tenant
+DATABASE_URL="$DATABASE_URL" ./scripts/backfill-fiat-to-swap.sh <tenant_id>
+```
+
+> Confirm each script's exact flags with `./scripts/<script>.sh --help` before running in production.

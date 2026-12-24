@@ -29,7 +29,7 @@ CREATE TABLE audit_logs (
 
 **Key Design Decisions:**
 - **Partitioned by time**: `created_at` is part of the primary key (`PRIMARY KEY (id, created_at)`), which PostgreSQL requires for partitioned tables. Monthly child partitions are created by `src/db/partition.rs`.
-- **Append-Only**: Rows are never updated. Rows are removed only by the retention job (see [Retention and archival](#retention-and-archival)), which archives them first and keeps rows for disputed transactions.
+- **Append-Only**: Rows are never updated. There is no scheduled purge job registered in `src/services/scheduler.rs`; retention is handled by dropping old monthly partitions (see [docs/partitioning.md](partitioning.md)).
 - **JSONB Storage**: Flexible diff format for any entity changes.
 - **Indexed for Performance**: Indexes are defined on the parent table and inherited by every partition.
 - **Timestamps**: `timestamp` and `created_at` both default to `NOW()` in the database. `AuditLog::log()` does not write either column, so both record the insert time. `created_at` is the partition key.
@@ -49,7 +49,6 @@ CREATE INDEX idx_audit_logs_entity_timestamp ON audit_logs(entity_id, timestamp 
 ```
 
 These indexes enable fast queries for audit trail reporting and forensic analysis. Because queries against the parent table are pruned to the relevant monthly partitions when a `created_at` predicate is supplied, always filter on `created_at` where possible.
-=======
 
 ## Implementation Details
 
@@ -240,81 +239,3 @@ business-entity transaction, `src/db/audit.rs` provides `AuditLogBatcher`.
   opens one database transaction and writes the whole batch before committing.
 - **Failure behavior:** if a flush fails, the batch is restored to the buffer
   and the error is returned to the caller; records are not dropped silently.
-- **Shutdown:** the application flushes the batcher during graceful shutdown so
-  buffered records are not lost when the process exits.
-
-Transactional audit writes that must commit atomically with business changes
-continue to use `AuditLog::log()` with the caller's SQL transaction.
-
-## Retention and archival
-
-`audit::run_retention` (in `src/db/audit.rs`) enforces the retention period using the partition machinery in `src/db/partition.rs`:
-
-- The period is read from `AUDIT_LOG_RETENTION_DAYS` and defaults to 365 days. A missing, non-numeric, zero or negative value falls back to the default.
-- Retention works at partition granularity: whole monthly partitions that fall entirely before the cutoff are candidates for removal, rather than individual rows being deleted from a single table.
-- Before a partition is dropped, its rows are exported to a gzip archive through an `ArchiveStorage` backend (`LocalDiskArchiveStorage` writes to local disk).
-- A partition is dropped only after the archive write returns success. If the write fails, the run returns an error and the partition is left untouched.
-- Rows that belong to disputed transactions are never discarded; a partition containing such rows is retained.
-- Each archive is recorded in the `audit_log_archives` table (`location`, `checksum`, `row_count`, `covers_from`, `covers_to`) so a period's archive can be located and verified.
-
-See [docs/partitioning.md](partitioning.md) for how partitions are created, named, and maintained.
-=======
-
-## Compliance Benefits
-
-### SOC2 Type II
-✅ Audit logging with tamper-evident design
-✅ Append-only audit trail (rows are only removed by the archive-first retention job)
-✅ Actor tracking (who made changes)
-✅ Timestamp tracking (when changes occurred)
-✅ Transaction consistency (same database transaction)
-
-### ISO 27001
-✅ Detailed change tracking
-✅ System accountability (actor field)
-✅ Change history (diffs in JSON)
-✅ Non-repudiation (immutable logs)
-
-## Future Enhancements
-
-1. **Cryptographic Signing**: Add hash chains or digital signatures to prevent even database-level tampering
-2. **Audit Log Export**: Archives are written by the retention job, but there is no tool yet to export or verify logs on demand for compliance audits
-3. **Real-time Alerting**: Alert on suspicious patterns (e.g., multiple rapid changes)
-4. **Durable Archive Storage**: Archives currently go to local disk; add a backend that writes to immutable storage (e.g., AWS S3 Glacier)
-5. **User Actor Integration**: Replace "system" actor with actual user identifiers when integrating authentication
-6. **Multi-Version Views**: Track full entity snapshots at each change point
-
-## Testing
-
-Unit tests are included in `src/db/audit.rs` (entry construction and the retention-period settings). For example:
-```rust
-#[test]
-fn test_audit_log_creation() {
-    let audit = AuditLog::new(
-        entity_id,
-        ENTITY_TRANSACTION,
-        "status_update",
-        Some(json!({"status": "pending"})),
-        Some(json!({"status": "completed"})),
-        "system",
-    );
-    assert_eq!(audit.action, "status_update");
-}
-```
-
-## Integration Notes
-
-- All state-changing operations should wrap their logic in a database transaction
-- Audit logging happens **before** the transaction commits
-- If audit logging fails, the entire transaction is rolled back (fail-safe design)
-- The `actor` field should be populated with the actual user/service performing the action
-
-## Migration Path
-
-The audit log migrations (including the partitioned `audit_logs` parent table and its monthly partitions) are applied automatically on:
-1. Application startup via SQLx migrations
-2. Database setup in CI/CD pipelines
-3. Manual deployment with `sqlx migrate run`
-
-No special migration steps are required beyond normal deployment procedures. See [docs/partitioning.md](partitioning.md) for partition creation and maintenance details.
-=======
