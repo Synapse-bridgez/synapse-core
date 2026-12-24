@@ -92,7 +92,14 @@ fn start_docker(compose_file: &str) -> anyhow::Result<()> {
     run_cmd(
         "docker",
         &["compose", "-f", compose_file, "up", "-d", "--wait"],
-    )?;
+    )
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "step 'start docker-compose services' failed.\n\
+             To rerun this step by hand: docker compose -f {compose_file} up -d --wait\n\
+             Underlying error: {e}"
+        )
+    })?;
     Ok(())
 }
 
@@ -170,7 +177,13 @@ fn ensure_database_exists() -> anyhow::Result<()> {
 fn run_migrations() -> anyhow::Result<()> {
     println!("\n-- Running database migrations --");
     // sqlx migrate run reads DATABASE_URL from the environment.
-    run_cmd("sqlx", &["migrate", "run"])?;
+    run_cmd("sqlx", &["migrate", "run"]).map_err(|e| {
+        anyhow::anyhow!(
+            "step 'run database migrations' failed.\n\
+             To rerun this step by hand: sqlx migrate run\n\
+             Underlying error: {e}"
+        )
+    })?;
     Ok(())
 }
 

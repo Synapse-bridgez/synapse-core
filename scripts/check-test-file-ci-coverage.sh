@@ -84,6 +84,15 @@ if [[ "${#MISSING[@]}" -gt 0 ]]; then
   for m in "${MISSING[@]}"; do
     echo "  - tests/${m}.rs"
   done
+  echo ""
+  echo "To fix this, do one of the following for each file listed above:"
+  echo "  1. Add an unrestricted 'cargo test' invocation (no --lib/--bins/--test flags) to a"
+  echo "     workflow file in .github/workflows/ — this covers all tests/ files at once."
+  echo "  2. Add a targeted invocation with '--test ${MISSING[*]}' to a workflow file."
+  echo "  3. If the file is intentionally excluded from CI, add its stem to the exclusion"
+  echo "     table in docs/ci-test-file-coverage.md."
+  echo ""
+  echo "Workflow files checked: $WORKFLOWS_DIR/*.yml"
   exit 1
 fi
 
