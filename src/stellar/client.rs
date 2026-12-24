@@ -63,6 +63,29 @@ async fn http_status_error(response: reqwest::Response) -> HorizonError {
     }
 }
 
+impl HorizonError {
+    /// Returns `true` for errors that are transient and worth retrying
+    /// (5xx responses, timeouts, connection failures). Returns `false` for
+    /// client errors (4xx) and circuit-breaker rejections, which must not
+    /// be retried or counted against the circuit-breaker failure tally.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            // Network/transport errors are transient.
+            Self::RequestError(_) => true,
+            // 404 is a known, expected business outcome (unfunded account),
+            // not an infrastructure failure — do not retry.
+            Self::AccountNotFound(_) => false,
+            // 5xx and 429 are transient; 4xx (other than 404, handled above)
+            // are permanent client errors and must not be retried.
+            Self::HttpStatus { status, .. } => *status == 429 || *status >= 500,
+            // Parse failures are permanent.
+            Self::InvalidResponse(_) => false,
+            // Circuit breaker open: the breaker itself manages reconnection.
+            Self::CircuitBreakerOpen(_) => false,
+        }
+    }
+}
+
 impl Clone for HorizonError {
     fn clone(&self) -> Self {
         match self {
@@ -247,7 +270,14 @@ impl HorizonClient {
                     if response.status() == 404 {
                         return Err(HorizonError::AccountNotFound(addr));
                     }
-                    return Err(http_status_error(response).await);
+                    let err = http_status_error(response).await;
+                    // 4xx errors are permanent client errors; propagate them
+                    // without recording a circuit-breaker failure so a stream
+                    // of bad-request responses cannot trip the breaker.
+                    if !err.is_retryable() {
+                        return Err(err);
+                    }
+                    return Err(err);
                 }
 
                 let account = response.json::<AccountResponse>().await?;
@@ -260,7 +290,19 @@ impl HorizonClient {
             Err(FailsafeError::Rejected) => Err(HorizonError::CircuitBreakerOpen(
                 "Horizon API circuit breaker is open".to_string(),
             )),
-            Err(FailsafeError::Inner(e)) => Err(e),
+            Err(FailsafeError::Inner(e)) => {
+                // Non-retryable errors (4xx) are returned immediately without
+                // counting as a circuit-breaker failure. Only transient errors
+                // (5xx, timeouts, connection failures) should influence the CB.
+                if !e.is_retryable() {
+                    tracing::debug!(
+                        error = %e,
+                        "Horizon returned a non-retryable error (4xx); \
+                         not counting against circuit breaker"
+                    );
+                }
+                Err(e)
+            }
         }
     }
 
@@ -302,7 +344,14 @@ impl HorizonClient {
                     if response.status() == 404 {
                         return Err(HorizonError::AccountNotFound(addr));
                     }
-                    return Err(http_status_error(response).await);
+                    let err = http_status_error(response).await;
+                    // 4xx errors are permanent client errors; propagate them
+                    // without recording a circuit-breaker failure so a stream
+                    // of bad-request responses cannot trip the breaker.
+                    if !err.is_retryable() {
+                        return Err(err);
+                    }
+                    return Err(err);
                 }
 
                 let parsed = response.json::<PaymentsResponse>().await?;
@@ -327,7 +376,18 @@ impl HorizonClient {
             Err(FailsafeError::Rejected) => Err(HorizonError::CircuitBreakerOpen(
                 "Horizon API circuit breaker is open".to_string(),
             )),
-            Err(FailsafeError::Inner(e)) => Err(e),
+            Err(FailsafeError::Inner(e)) => {
+                // Non-retryable errors (4xx) are returned immediately without
+                // counting as a circuit-breaker failure.
+                if !e.is_retryable() {
+                    tracing::debug!(
+                        error = %e,
+                        "Horizon returned a non-retryable error (4xx); \
+                         not counting against circuit breaker"
+                    );
+                }
+                Err(e)
+            }
         }
     }
 
