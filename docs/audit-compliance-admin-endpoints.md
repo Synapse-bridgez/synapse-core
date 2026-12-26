@@ -80,3 +80,10 @@ malformed cursor is rejected with `400 Bad Request`.
 2. If the response contains a non-null `next_cursor`, request
    `GET /admin/audit?cursor=<next_cursor>` to fetch the next page.
 3. Repeat until `next_cursor` is `null`, which indicates the end of the list.
+
+## Bulk status endpoint
+
+> **Note:** The bulk status endpoint (`POST /admin/bulk-status`) returns `200 OK` on full success, `207 Multi-Status` for partial failures, and `400 Bad Request` / `403 Forbidden` for invalid input or missing admin scope. See `src/handlers/admin/bulk_status.rs` for the implementation and `docs/api-reference.md` for the full request/response schema.
+
+
+
